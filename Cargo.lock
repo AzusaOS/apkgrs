@@ -167,11 +167,11 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rsurl"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2773f0e438b9d774d83cca63021d6b265b2a31b7e8eb2085d46a56648f2d888b"
+checksum = "f2bd78855acdaca918b848ebf8fafe211f41ae3cbffbcb86fc0b26de4010e9a2"
 dependencies = [
- "compcol 0.7.9",
+ "compcol 0.8.3",
  "futures-channel",
  "futures-util",
  "js-sys",
