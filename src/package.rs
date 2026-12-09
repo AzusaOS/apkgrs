@@ -73,6 +73,7 @@ impl FileKind {
 
 /// Attributes of a node inside a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Attr {
     /// Local inode number (1 = package root).
     pub ino: u32,
@@ -94,6 +95,7 @@ impl Attr {
 
 /// One directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DirEntry {
     pub name: String,
     /// Local inode number.
@@ -232,7 +234,7 @@ impl std::fmt::Debug for Package {
 fn not_found_or(e: fstool::Error) -> Error {
     match &e {
         fstool::Error::InvalidArgument(m) if m.contains("no such entry") => Error::NotFound,
-        _ => Error::from(e),
+        _ => Error::fs(e),
     }
 }
 
@@ -290,7 +292,7 @@ impl Package {
     }
 
     /// Number of inodes in the package image.
-    pub fn inode_count(&self) -> u32 {
+    pub(crate) fn inode_count(&self) -> u32 {
         self.inodes
     }
 
@@ -413,8 +415,8 @@ impl Package {
             remote: remote.clone(),
             pos: 0,
         };
-        let sq = Squashfs::open(&mut dev)?;
-        let root = sq.inode_meta(&mut dev, "/")?;
+        let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
+        let root = sq.inode_meta(&mut dev, "/").map_err(Error::fs)?;
         let opened = Opened {
             remote,
             sq: Mutex::new(sq),
@@ -490,22 +492,26 @@ impl Package {
     // ---- node API (local inode numbers) ----------------------------------
 
     /// Attributes of local node `ino`.
-    pub fn node_attr(&self, ino: u32) -> Result<Attr> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn node_attr(&self, ino: u32) -> Result<Attr> {
         self.opened()?.node_attr(ino)
     }
 
     /// Look `name` up in directory node `parent`.
-    pub fn node_lookup(&self, parent: u32, name: &str) -> Result<Attr> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn node_lookup(&self, parent: u32, name: &str) -> Result<Attr> {
         self.opened()?.node_lookup(parent, name)
     }
 
     /// Entries of directory node `ino`.
-    pub fn node_readdir(&self, ino: u32) -> Result<Arc<Vec<DirEntry>>> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn node_readdir(&self, ino: u32) -> Result<Arc<Vec<DirEntry>>> {
         self.opened()?.node_readdir(ino)
     }
 
     /// Symlink target of node `ino`.
-    pub fn node_readlink(&self, ino: u32) -> Result<String> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn node_readlink(&self, ino: u32) -> Result<String> {
         let o = self.opened()?;
         let p = o.path_of(ino)?;
         let mut dev = o.dev();
@@ -516,7 +522,8 @@ impl Package {
     }
 
     /// Read file node `ino`.
-    pub fn node_read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn node_read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let o = self.opened()?;
         let p = o.path_of(ino)?;
         o.read_path(&p, offset, buf)
@@ -600,6 +607,7 @@ impl Opened {
         Ok(a)
     }
 
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     fn node_attr(&self, ino: u32) -> Result<Attr> {
         if let Some(a) = self.nodes.lock().unwrap().attrs.get(&ino) {
             return Ok(a.clone());
@@ -643,6 +651,7 @@ impl Opened {
         Ok(list)
     }
 
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     fn node_lookup(&self, parent: u32, name: &str) -> Result<Attr> {
         let list = self.node_readdir(parent)?;
         let e = list

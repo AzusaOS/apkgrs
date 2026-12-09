@@ -29,14 +29,16 @@ use crate::timefmt;
 pub const DEFAULT_PREFIX: &str = "https://data.apkg.net/";
 
 /// Inode of the database root directory.
-pub const ROOT_INO: u64 = 1;
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) const ROOT_INO: u64 = 1;
 /// Inode of the merged `ld.so.cache`.
-pub const LDSO_INO: u64 = 2;
+pub(crate) const LDSO_INO: u64 = 2;
 /// First inode handed to packages.
-pub const FIRST_PKG_INO: u64 = 1000;
+pub(crate) const FIRST_PKG_INO: u64 = 1000;
 
 /// Database configuration.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Config {
     /// Repository URL prefix, ending in `/`.
     pub prefix: String,
@@ -74,10 +76,11 @@ impl Config {
 
 /// Callback receiving `(inode, offset, data)` when a virtual file changes
 /// (used to push the new `ld.so.cache` into the kernel page cache).
-pub type NotifyFn = Box<dyn Fn(u64, u64, &[u8]) + Send + Sync>;
+pub(crate) type NotifyFn = Box<dyn Fn(u64, u64, &[u8]) + Send + Sync>;
 
 /// Result of resolving a name in the database root.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Lookup {
     /// The merged `ld.so.cache` file.
     LdsoCache,
@@ -89,13 +92,14 @@ pub enum Lookup {
 
 /// Something that owns an inode number.
 #[derive(Debug, Clone)]
-pub enum Node {
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) enum Node {
     Root,
     LdsoCache,
     /// Package symlink (`name → full name`).
     PackageLink(Arc<Package>),
     /// Node inside a package; the `u32` is the package-local inode number.
-    PackageNode(Arc<Package>, u32),
+    InPackage(Arc<Package>, u32),
 }
 
 struct Shared {
@@ -181,7 +185,8 @@ impl Db {
     }
 
     /// Set the virtual-file change callback.
-    pub fn set_notify(&self, f: NotifyFn) {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn set_notify(&self, f: NotifyFn) {
         *self.shared.notify.write().unwrap() = Some(f);
     }
 
@@ -561,7 +566,8 @@ impl Db {
 
     /// Snapshot of the inode allocation, so a new process can take over a
     /// live mount and keep every inode number the kernel already knows.
-    pub fn inode_state(&self) -> InodeState {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn inode_state(&self) -> InodeState {
         let next = *self.shared.next_ino.lock().unwrap();
         let packages = self
             .shared
@@ -577,7 +583,8 @@ impl Db {
     /// Re-create the packages of `state` at their recorded inode numbers.
     /// Call before serving requests. Packages that can no longer be found
     /// are skipped (their inodes will report "not found").
-    pub fn restore_inodes(&self, state: &InodeState) -> Result<()> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn restore_inodes(&self, state: &InodeState) -> Result<()> {
         {
             let mut next = self.shared.next_ino.lock().unwrap();
             *next = (*next).max(state.next);
@@ -604,13 +611,15 @@ impl Db {
     /// Start allocating inodes at `base` or above. Used when taking over a
     /// mount whose previous inode numbering is unknown, so stale kernel
     /// references cannot alias new packages.
-    pub fn reserve_inodes(&self, base: u64) {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn reserve_inodes(&self, base: u64) {
         let mut next = self.shared.next_ino.lock().unwrap();
         *next = (*next).max(base);
     }
 
     /// Inode number for a lookup result.
-    pub fn lookup_ino(l: &Lookup) -> u64 {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn lookup_ino(l: &Lookup) -> u64 {
         match l {
             Lookup::LdsoCache => LDSO_INO,
             Lookup::PackageLink(p) => p.start_ino(),
@@ -619,7 +628,8 @@ impl Db {
     }
 
     /// Who owns inode `ino`.
-    pub fn node(&self, ino: u64) -> Result<Node> {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn node(&self, ino: u64) -> Result<Node> {
         match ino {
             ROOT_INO => return Ok(Node::Root),
             LDSO_INO => return Ok(Node::LdsoCache),
@@ -634,24 +644,27 @@ impl Db {
         if local > u64::from(pkg.inode_count()) {
             return Err(Error::NotFound);
         }
-        Ok(Node::PackageNode(pkg.clone(), local as u32))
+        Ok(Node::InPackage(pkg.clone(), local as u32))
     }
 
     /// Total number of inodes handed out so far (for statfs).
-    pub fn inodes_allocated(&self) -> u64 {
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn inodes_allocated(&self) -> u64 {
         *self.shared.next_ino.lock().unwrap()
     }
 }
 
 /// Inode allocation snapshot (see [`Db::inode_state`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InodeState {
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) struct InodeState {
     /// Next free inode.
-    pub next: u64,
+    pub(crate) next: u64,
     /// (start inode, platform, package hash)
-    pub packages: Vec<(u64, ArchOs, [u8; 32])>,
+    pub(crate) packages: Vec<(u64, ArchOs, [u8; 32])>,
 }
 
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
 impl InodeState {
     /// Text encoding: a header line, then one line per package.
     pub fn encode(&self) -> String {
@@ -718,11 +731,13 @@ impl SubDb {
     }
 
     /// Every package record of this database (metadata included).
+    #[doc(hidden)]
     pub fn records(&self) -> Result<Vec<crate::apdb::PackageRecord>> {
         self.store.read().unwrap().records()
     }
 
     /// Every pin of this database, all channels.
+    #[doc(hidden)]
     pub fn all_pins(&self) -> Vec<crate::apdb::Pin> {
         self.store
             .read()

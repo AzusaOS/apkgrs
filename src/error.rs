@@ -5,6 +5,7 @@ use std::io;
 
 /// Errors returned by apkg.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Local I/O failure.
     Io(io::Error),
@@ -62,8 +63,10 @@ impl From<io::Error> for Error {
     }
 }
 
-impl From<fstool::Error> for Error {
-    fn from(e: fstool::Error) -> Self {
+impl Error {
+    /// Conversion from the squashfs layer (kept out of the public API so
+    /// fstool is not a public dependency).
+    pub(crate) fn fs(e: fstool::Error) -> Self {
         match e {
             fstool::Error::Io(e) => Error::Io(e),
             other => Error::Squashfs(other.to_string()),
@@ -71,8 +74,9 @@ impl From<fstool::Error> for Error {
     }
 }
 
-impl From<rsurl::Error> for Error {
-    fn from(e: rsurl::Error) -> Self {
+impl Error {
+    /// Conversion from the HTTP layer (see [`Error::fs`]).
+    pub(crate) fn http(e: rsurl::Error) -> Self {
         Error::Http(e.to_string())
     }
 }

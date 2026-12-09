@@ -22,41 +22,111 @@
 //! (the `/pkg/main` tree of AzusaOS); the `bin` feature builds the `apkg`
 //! daemon. Everything is pure Rust with no C dependency, and builds for the
 //! libc-free `x86_64-unknown-linux-fullrust` target.
+//!
+//! # Stability
+//!
+//! The public API is what this page documents: the items at the crate root
+//! and, with the `fuse` feature, [`fuse`]. It is built to grow without a
+//! breaking release:
+//!
+//! * [`Error`], [`Lookup`], [`Os`] and [`Arch`] are `#[non_exhaustive]`:
+//!   new variants may appear, so matches need a `_` arm. [`FileKind`] (the
+//!   POSIX file types) and [`JsonValue`] (the JSON value kinds) are closed
+//!   sets and stay exhaustive.
+//! * [`Config`], [`Attr`], [`DirEntry`], [`CacheCleanup`] and
+//!   [`fuse::MountOptions`] are `#[non_exhaustive]`: their fields may be read
+//!   and set, but they are built with their constructor or `Default`, so
+//!   fields may be added.
+//! * The auto traits and derives checked in `tests/api.rs` (`Send + Sync`
+//!   everywhere, `Copy` on the small platform types) are promised.
+//!
+//! No dependency is public: no foreign type appears in the API. Items
+//! marked `#[doc(hidden)]` (the `__private` module, the `log!` macro) serve
+//! the binaries of this package and may change in any release.
 
-pub mod apdb;
-pub mod base64;
-pub mod cache;
-pub mod collate;
-pub mod db;
+mod apdb;
+mod base64;
+mod cache;
+mod collate;
+mod db;
 mod error;
-pub mod http;
-pub mod json;
-pub mod jwt;
-pub mod ldcache;
-pub mod osarch;
-pub mod package;
-pub mod pkgfile;
-pub mod remote;
-pub mod sig;
-pub mod store;
-pub mod timefmt;
+mod http;
+mod json;
+mod jwt;
+mod ldcache;
+mod osarch;
+mod package;
+mod pkgfile;
+mod remote;
+mod sig;
+mod store;
+mod timefmt;
 
 #[cfg(feature = "fuse")]
 pub mod fuse;
 #[cfg(any(feature = "fuse", feature = "tools"))]
-pub mod sys;
+mod sys;
 
 #[cfg(feature = "tools")]
-pub mod convert;
+mod convert;
 #[cfg(feature = "tools")]
-pub mod index;
+mod index;
 #[cfg(feature = "tools")]
-pub mod sign;
+mod sign;
 
-pub use db::{Config, Db, Lookup, Node};
+pub use cache::CacheCleanup;
+pub use db::{Config, DEFAULT_CHANNEL, DEFAULT_PREFIX, Db, LATEST_CHANNEL, Lookup, SubDb};
 pub use error::{Error, Result};
+pub use json::Value as JsonValue;
 pub use osarch::{Arch, ArchOs, Os};
 pub use package::{Attr, DirEntry, FileKind, Package};
+
+/// Internals shared with the binaries, examples and tests of this package.
+/// Not part of the public API: anything here may change in any release.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::apdb::{Database, PackageRecord, Pin};
+
+    pub fn log_line(args: std::fmt::Arguments<'_>) {
+        if crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        use std::io::Write;
+        let t = crate::timefmt::now();
+        let stamp = crate::timefmt::stamp(t);
+        let line = format!(
+            "{}/{}/{} {}:{}:{} {}\n",
+            &stamp[0..4],
+            &stamp[4..6],
+            &stamp[6..8],
+            &stamp[8..10],
+            &stamp[10..12],
+            &stamp[12..14],
+            args
+        );
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
+
+    pub mod sig {
+        pub use crate::sig::*;
+    }
+    #[cfg(any(feature = "fuse", feature = "tools"))]
+    pub mod sys {
+        pub use crate::sys::*;
+    }
+    #[cfg(feature = "tools")]
+    pub mod convert {
+        pub use crate::convert::*;
+    }
+    #[cfg(feature = "tools")]
+    pub mod index {
+        pub use crate::index::*;
+    }
+    #[cfg(feature = "tools")]
+    pub mod sign {
+        pub use crate::sign::*;
+    }
+}
 
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,29 +138,9 @@ pub fn set_quiet(q: bool) {
     QUIET.store(q, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Log a line to stderr, Go `log.Printf` style. Internal.
 #[doc(hidden)]
-pub fn log_line(args: std::fmt::Arguments<'_>) {
-    if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    use std::io::Write;
-    let t = timefmt::now();
-    let stamp = timefmt::stamp(t);
-    let line = format!(
-        "{}/{}/{} {}:{}:{} {}\n",
-        &stamp[0..4],
-        &stamp[4..6],
-        &stamp[6..8],
-        &stamp[8..10],
-        &stamp[10..12],
-        &stamp[12..14],
-        args
-    );
-    let _ = std::io::stderr().lock().write_all(line.as_bytes());
-}
-
-/// Log a line to stderr, Go `log.Printf` style.
 #[macro_export]
 macro_rules! log {
-    ($($t:tt)*) => { $crate::log_line(format_args!($($t)*)) };
+    ($($t:tt)*) => { $crate::__private::log_line(format_args!($($t)*)) };
 }

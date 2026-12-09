@@ -194,11 +194,6 @@ impl RemoteFile {
         })
     }
 
-    /// Decoded package header.
-    pub fn header(&self) -> &Header {
-        &self.header
-    }
-
     /// Size of the squashfs image.
     pub fn data_len(&self) -> u64 {
         self.data_len

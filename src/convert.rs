@@ -172,7 +172,7 @@ impl Image {
             Err(fstool::Error::InvalidArgument(m)) if m.contains("no such entry") => {
                 return Ok(None);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(Error::fs(e)),
         };
         let mut v = Vec::new();
         r.read_to_end(&mut v)?;
@@ -201,9 +201,9 @@ pub fn convert(signer: &dyn Signer, input: &Path, out_dir: &Path) -> Result<Conv
     let pn = PackageName::parse(&full)?;
     crate::log!("preparing {} ...", input.display());
 
-    let mut dev = FileBackend::open_read_only(input)?;
+    let mut dev = FileBackend::open_read_only(input).map_err(Error::fs)?;
     let file_size = dev.total_size();
-    let sq = Squashfs::open(&mut dev)?;
+    let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
     let inodes = sq.superblock().inode_count;
     let created = i64::from(sq.superblock().mkfs_time);
     let mut img = Image { sq, dev };

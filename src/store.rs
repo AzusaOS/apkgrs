@@ -64,8 +64,6 @@ pub struct Store {
 /// How a database update affects the stored pins.
 #[derive(Debug, Clone)]
 pub enum PinUpdate {
-    /// Leave pins untouched.
-    Keep,
     /// Add or overwrite these pins (delta updates).
     Merge(Vec<Pin>),
     /// The given set becomes the complete pin list (full database).
@@ -176,10 +174,6 @@ impl Store {
     /// Number of packages reachable by name.
     pub fn len(&self) -> usize {
         self.by_name.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
     }
 
     /// Exact lookup by full name.
@@ -322,7 +316,6 @@ impl Store {
 
         let mut pin_map = self.pins.clone();
         match pins {
-            PinUpdate::Keep => {}
             PinUpdate::Merge(list) => {
                 for p in list {
                     pin_map.insert((p.channel, p.prefix), p.version);
@@ -419,7 +412,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let file = dir.join("main.linux.amd64.apkgdb");
         let mut s = Store::load(file.clone());
-        assert!(s.is_empty());
+        assert!(s.len() == 0);
         let n = s
             .merge_and_save(
                 "20200101000000",

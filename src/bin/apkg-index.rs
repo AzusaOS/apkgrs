@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use apkg::index::{Index, Trust, read_package};
-use apkg::sign::{DB_KEY_LABEL, KeySource};
-use apkg::{ArchOs, Config, Db, log, sig};
+use apkg::__private::index::{Index, Trust, read_package};
+use apkg::__private::sig;
+use apkg::__private::sign::{DB_KEY_LABEL, KeySource};
+use apkg::{ArchOs, Config, Db, log};
 
 struct Opts {
     db: String,
@@ -44,7 +45,7 @@ fn usage() -> ! {
            -allow_untrusted       accept keys clients do not trust (testing; implies -no_upload)\n\
          \n\
          Key ({DB_KEY_LABEL}): HSM=yubihsm2 or HSM=file:<ed25519 seed file>.",
-        apkg::db::DEFAULT_PREFIX
+        apkg::DEFAULT_PREFIX
     );
     std::process::exit(2)
 }
@@ -68,7 +69,7 @@ fn parse_args() -> Opts {
         db: "main".into(),
         dir: None,
         out: None,
-        prefix: apkg::db::DEFAULT_PREFIX.into(),
+        prefix: apkg::DEFAULT_PREFIX.into(),
         upload: true,
         s3: "s3://azusa/db".into(),
         profile: "cf".into(),

@@ -148,6 +148,7 @@ pub fn parse(data: &[u8]) -> Result<Database> {
 
 /// Like [`parse`], but accept a valid signature by any key (repository
 /// tooling tests). Never use this to load a database clients will serve.
+#[cfg_attr(not(feature = "tools"), allow(dead_code))]
 pub fn parse_any_signer(data: &[u8]) -> Result<Database> {
     parse_inner(data, false)
 }

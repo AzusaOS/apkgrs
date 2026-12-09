@@ -266,7 +266,7 @@ fn main() -> Res<()> {
                 break;
             }
             used += size;
-            let h = apkg::sig::sha256(&p.read_file(&f)?);
+            let h = apkg::__private::sig::sha256(&p.read_file(&f)?);
             sums.push_str(&format!("{}  /pkg/main/{}{f}\n", hex(&h), p.name()));
         }
         env.push_str(&format!(

@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 
 fn request(url: &str) -> Result<rsurl::Request> {
-    Ok(rsurl::Request::get(url)?
+    Ok(rsurl::Request::get(url)
+        .map_err(Error::http)?
         .header("User-Agent", concat!("apkg/", env!("CARGO_PKG_VERSION")))
         // We verify every byte ourselves; keep the wire format raw so byte
         // ranges map 1:1 onto the file.
@@ -18,17 +19,19 @@ fn request(url: &str) -> Result<rsurl::Request> {
 
 /// GET a URL; returns the status code and body.
 pub fn get(url: &str) -> Result<(u16, Vec<u8>)> {
-    let r = request(url)?.send()?;
+    let r = request(url)?.send().map_err(Error::http)?;
     Ok((r.status, r.body))
 }
 
 /// POST `body`; returns the status code and response body.
+#[cfg_attr(not(feature = "tools"), allow(dead_code))]
 pub fn post(url: &str, content_type: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
     let r = request(url)?
         .method("POST")
         .header("Content-Type", content_type)
         .body(body)
-        .send()?;
+        .send()
+        .map_err(Error::http)?;
     Ok((r.status, r.body))
 }
 
@@ -48,7 +51,8 @@ pub fn get_range(url: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
     }
     let r = request(url)?
         .header("Range", &format!("bytes={}-{}", offset, offset + len - 1))
-        .send()?;
+        .send()
+        .map_err(Error::http)?;
     let body = match r.status {
         206 => r.body,
         // server ignored the range: slice the full body

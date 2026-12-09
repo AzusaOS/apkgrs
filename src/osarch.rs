@@ -5,6 +5,7 @@ use std::fmt;
 
 /// Operating system of a package database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Os {
     Any,
     Linux,
@@ -14,6 +15,7 @@ pub enum Os {
 
 /// CPU architecture of a package database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Arch {
     Any,
     X86,

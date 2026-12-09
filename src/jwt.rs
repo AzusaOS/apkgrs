@@ -8,10 +8,6 @@ use crate::sig;
 /// A JWT whose signature has been verified against a trusted database key.
 #[derive(Debug, Clone)]
 pub struct VerifiedToken {
-    /// Signing key id (base64url ed25519 public key).
-    pub key_id: String,
-    /// Owner of the signing key.
-    pub key_name: &'static str,
     /// Decoded claims.
     pub payload: Value,
 }
@@ -38,7 +34,7 @@ pub fn verify_db_token(token: &str) -> Result<VerifiedToken> {
         .get("kid")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Integrity("jwt: missing kid".into()))?;
-    let key_name = sig::db_key_name(kid)
+    sig::db_key_name(kid)
         .ok_or_else(|| Error::Integrity("unknown key used for jwt signature".into()))?;
     let public = dec(kid, "kid")?;
     let signature = dec(s64, "signature")?;
@@ -48,11 +44,7 @@ pub fn verify_db_token(token: &str) -> Result<VerifiedToken> {
     }
     let payload = Value::parse(&dec(p64, "payload")?)
         .map_err(|e| Error::Format(format!("jwt payload: {e}")))?;
-    Ok(VerifiedToken {
-        key_id: kid.to_string(),
-        key_name,
-        payload,
-    })
+    Ok(VerifiedToken { payload })
 }
 
 #[cfg(test)]

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use apkg::db::InodeState;
+use apkg::__private::sys;
 use apkg::fuse::{Handoff, Mount, MountOptions, Server};
-use apkg::{ArchOs, Config, Db, log, sys};
+use apkg::{ArchOs, Config, Db, log};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
 
@@ -21,10 +21,6 @@ const DATE_TAG: &str = env!("APKG_DATE_TAG");
 /// binary that contains it, so it never swaps this daemon for the Go one
 /// (or anything else) shipped under the same package name.
 static SELF_UPDATE_MARKER: &[u8] = b"apkgrs:self-update-compatible:v1";
-
-/// Inherited connections whose inode numbering is unknown get fresh inodes
-/// from here, far above anything the previous process handed out.
-const UNKNOWN_HANDOFF_INODE_BASE: u64 = 1 << 40;
 
 struct Opts {
     db: String,
@@ -58,7 +54,7 @@ fn usage() -> ! {
            -cache_days <n>   hourly (and on SIGHUP), delete cached packages unused for\n  \
                              n days, fractions allowed (default: 0, keep everything)\n  \
            -version          print version and exit",
-        apkg::db::DEFAULT_PREFIX
+        apkg::DEFAULT_PREFIX
     );
     std::process::exit(2)
 }
@@ -71,7 +67,7 @@ fn parse_args() -> Opts {
         prefix: None,
         threads: 8,
         ctrl: true,
-        channel: apkg::db::DEFAULT_CHANNEL.into(),
+        channel: apkg::DEFAULT_CHANNEL.into(),
         self_update: true,
         cache_age: Duration::ZERO,
     };
@@ -150,37 +146,12 @@ struct Mounted {
 
 /// Take over a mount handed over by a previous process (graceful restart).
 fn adopt(db: &Db, h: &Handoff, base: &Path, name: &str) -> std::io::Result<Mounted> {
-    match h.state.as_ref().map(|p| (p, std::fs::read_to_string(p))) {
-        Some((p, Ok(text))) => {
-            let _ = std::fs::remove_file(p);
-            match InodeState::decode(&text) {
-                Some(st) => {
-                    if let Err(e) = db.restore_inodes(&st) {
-                        log!("apkg: failed to restore inodes: {e}");
-                    }
-                    log!(
-                        "apkg: restored {} packages from previous process",
-                        st.packages.len()
-                    );
-                }
-                None => {
-                    log!("apkg: unreadable inode state, starting fresh numbering");
-                    db.reserve_inodes(UNKNOWN_HANDOFF_INODE_BASE);
-                }
-            }
-        }
-        _ => {
-            log!("apkg: no inode state from previous process, starting fresh numbering");
-            db.reserve_inodes(UNKNOWN_HANDOFF_INODE_BASE);
-        }
-    }
-    let m = Mount::inherited(h)?;
-    let server = Server::new_inherited(db.clone(), m, h.minor);
+    let server = Server::adopt(db.clone(), h)?;
     // the overlay (if any) stays mounted across the exec
-    let overlay = (h.mountpoint == base.join(format!(".{name}-ro"))).then(|| base.join(name));
+    let overlay = (h.mountpoint() == base.join(format!(".{name}-ro"))).then(|| base.join(name));
     log!(
         "apkgfs: took over FUSE connection on {}",
-        h.mountpoint.display()
+        h.mountpoint().display()
     );
     Ok(Mounted { server, overlay })
 }

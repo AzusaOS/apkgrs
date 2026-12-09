@@ -6,8 +6,9 @@
 
 use std::path::PathBuf;
 
-use apkg::sign::{KeySource, PKG_KEY_LABEL};
-use apkg::{convert, log, sig};
+use apkg::__private::sign::{KeySource, PKG_KEY_LABEL};
+use apkg::__private::{convert, sig};
+use apkg::log;
 
 fn usage() -> ! {
     eprintln!(

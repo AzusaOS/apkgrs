@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The public API is now only what is meant to be used: the crate-root
+  types and `fuse::{Mount, MountOptions, Server, Handoff}`. The internal
+  modules (`apdb`, `sig`, `store`, `remote`, `http`, `jwt`, `fuse::abi`, ...)
+  are private; the repository tools reach theirs through a hidden module.
+- `Error`, `Lookup`, `Os`, `Arch`, `Config`, `Attr`, `DirEntry`,
+  `CacheCleanup` and `MountOptions` are `#[non_exhaustive]`, so later
+  releases can add variants and fields.
+- `Error` no longer converts from `fstool` and `rsurl` errors, so neither
+  crate is a public dependency.
+- `Server::adopt(db, &handoff)` takes over a handed-over mount, inode
+  numbering included; it replaces `Mount::inherited` and
+  `Server::new_inherited`, and `InodeState` is internal.
+- `json::Value` is re-exported as `JsonValue`; `cache::CacheCleanup`,
+  `db::SubDb` and the `DEFAULT_*`/`LATEST_CHANNEL` constants are at the
+  crate root.
+
 ## [0.0.2](https://github.com/AzusaOS/apkgrs/compare/v0.0.1...v0.0.2) - 2026-11-05
 
 ### Other

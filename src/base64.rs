@@ -1,5 +1,6 @@
 //! Minimal base64 codec (standard and URL-safe alphabets, padding optional).
 
+#[cfg_attr(not(feature = "tools"), allow(dead_code))]
 const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -66,6 +67,7 @@ pub fn encode_url(data: &[u8]) -> String {
 }
 
 /// Encode with the standard alphabet and padding.
+#[cfg_attr(not(feature = "tools"), allow(dead_code))]
 pub fn encode_std(data: &[u8]) -> String {
     encode_with(data, STD, true)
 }

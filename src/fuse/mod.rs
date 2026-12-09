@@ -10,7 +10,9 @@
 //!   database;
 //! * `ld.so.cache` is the merged loader cache of every library package.
 
-pub mod abi;
+// The protocol table lists more than this server uses.
+#[allow(dead_code)]
+mod abi;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -56,6 +58,7 @@ enum MountKind {
 
 /// Mount options.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MountOptions {
     /// Let other users access the mount (`allow_other`).
     pub allow_other: bool,
@@ -187,7 +190,7 @@ impl Mount {
     /// Adopt a FUSE connection inherited from a previous process (see
     /// [`Server::graceful_exec`] and [`Handoff::from_env`]). The kernel
     /// mount already exists; unmounting later works as for a fresh mount.
-    pub fn inherited(handoff: &Handoff) -> io::Result<Mount> {
+    fn inherited(handoff: &Handoff) -> io::Result<Mount> {
         use std::os::fd::FromRawFd;
         if handoff.fd < 0 {
             return Err(io::Error::new(
@@ -265,23 +268,32 @@ pub struct Server {
 
 /// Environment variables carrying a live mount to a new process. The fd
 /// and mountpoint names match the Go daemon's.
-pub const ENV_FD: &str = "APKG_FUSE_FD";
-pub const ENV_MOUNTPOINT: &str = "APKG_MOUNT_POINT";
-pub const ENV_STATE: &str = "APKG_FUSE_STATE";
-pub const ENV_MINOR: &str = "APKG_FUSE_MINOR";
+const ENV_FD: &str = "APKG_FUSE_FD";
+const ENV_MOUNTPOINT: &str = "APKG_MOUNT_POINT";
+const ENV_STATE: &str = "APKG_FUSE_STATE";
+const ENV_MINOR: &str = "APKG_FUSE_MINOR";
+
+/// First inode number used after a handover whose inode state is missing
+/// (e.g. from the Go daemon): far above anything the kernel may still hold.
+const UNKNOWN_HANDOFF_INODE_BASE: u64 = 1 << 40;
 
 /// A FUSE connection handed over by a previous process.
 #[derive(Debug, Clone)]
 pub struct Handoff {
-    pub fd: i32,
-    pub mountpoint: PathBuf,
+    fd: i32,
+    mountpoint: PathBuf,
     /// Inode allocation state file written by the previous process.
-    pub state: Option<PathBuf>,
+    state: Option<PathBuf>,
     /// Protocol minor negotiated by the previous process, if known.
-    pub minor: Option<u32>,
+    minor: Option<u32>,
 }
 
 impl Handoff {
+    /// Mountpoint of the inherited mount.
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
     /// Read (and remove from the environment) a handoff left by
     /// [`Server::graceful_exec`] or by the Go daemon's graceful restart.
     ///
@@ -331,9 +343,49 @@ impl Server {
         s
     }
 
+    /// Take over the mount handed over by a previous process (see
+    /// [`Server::graceful_exec`] and [`Handoff::from_env`]): its inode
+    /// numbering is restored into `db`, so the kernel's references stay
+    /// valid, and requests are served at once (the INIT handshake already
+    /// happened). Call before `db` is used to look anything up.
+    pub fn adopt(db: Db, handoff: &Handoff) -> io::Result<Arc<Server>> {
+        let state = handoff
+            .state
+            .as_ref()
+            .map(|p| (p, std::fs::read_to_string(p)));
+        match state {
+            Some((p, Ok(text))) => {
+                let _ = std::fs::remove_file(p);
+                match db::InodeState::decode(&text) {
+                    Some(st) => {
+                        if let Err(e) = db.restore_inodes(&st) {
+                            crate::log!("apkgfs: failed to restore inodes: {e}");
+                        }
+                        crate::log!(
+                            "apkgfs: restored {} packages from previous process",
+                            st.packages.len()
+                        );
+                    }
+                    None => {
+                        crate::log!("apkgfs: unreadable inode state, starting fresh numbering");
+                        db.reserve_inodes(UNKNOWN_HANDOFF_INODE_BASE);
+                    }
+                }
+            }
+            _ => {
+                crate::log!(
+                    "apkgfs: no inode state from previous process, starting fresh numbering"
+                );
+                db.reserve_inodes(UNKNOWN_HANDOFF_INODE_BASE);
+            }
+        }
+        let mount = Mount::inherited(handoff)?;
+        Ok(Self::new_inherited(db, mount, handoff.minor))
+    }
+
     /// Serve a connection inherited from a previous process: the kernel
     /// handshake (INIT) already happened, so requests are served at once.
-    pub fn new_inherited(db: Db, mount: Mount, minor: Option<u32>) -> Arc<Server> {
+    fn new_inherited(db: Db, mount: Mount, minor: Option<u32>) -> Arc<Server> {
         let s = Self::new(db, mount);
         s.minor.store(minor.unwrap_or(28), Ordering::Release);
         s.initialized.store(true, Ordering::Release);
@@ -635,7 +687,7 @@ impl Server {
                 blksize: 4096,
                 ..Default::default()
             },
-            Node::PackageNode(p, local) => {
+            Node::InPackage(p, local) => {
                 let a = p.node_attr(*local)?;
                 FileAttr {
                     ino,
@@ -667,7 +719,7 @@ impl Server {
         };
         let res = match self.db.node(h.nodeid) {
             Ok(Node::Root) => self.db.lookup(name).map(|l| Db::lookup_ino(&l)),
-            Ok(Node::PackageNode(p, local)) => p.node_lookup(local, name).map(|a| p_ino(&p, a.ino)),
+            Ok(Node::InPackage(p, local)) => p.node_lookup(local, name).map(|a| p_ino(&p, a.ino)),
             Ok(_) => return Self::err(h, ENOTDIR),
             Err(e) => Err(e),
         };
@@ -703,7 +755,7 @@ impl Server {
     fn readlink(&self, h: &InHeader) -> Option<Vec<u8>> {
         match self.db.node(h.nodeid) {
             Ok(Node::PackageLink(p)) => Self::ok(h, p.name().as_bytes()),
-            Ok(Node::PackageNode(p, local)) => match p.node_readlink(local) {
+            Ok(Node::InPackage(p, local)) => match p.node_readlink(local) {
                 Ok(t) => Self::ok(h, t.as_bytes()),
                 Err(e) => Self::err(h, Self::errno(&e)),
             },
@@ -719,7 +771,7 @@ impl Server {
         }
         let ok = match self.db.node(h.nodeid) {
             Ok(Node::LdsoCache) => true,
-            Ok(Node::PackageNode(p, local)) => match p.node_attr(local) {
+            Ok(Node::InPackage(p, local)) => match p.node_attr(local) {
                 Ok(a) => a.kind == FileKind::File,
                 Err(e) => return Self::err(h, Self::errno(&e)),
             },
@@ -747,7 +799,7 @@ impl Server {
                 let end = start.saturating_add(size).min(d.len());
                 Self::ok(h, &d[start..end])
             }
-            Ok(Node::PackageNode(p, local)) => {
+            Ok(Node::InPackage(p, local)) => {
                 let mut buf = vec![0u8; size];
                 match p.node_read(local, off, &mut buf) {
                     Ok(n) => Self::ok(h, &buf[..n]),
@@ -763,7 +815,7 @@ impl Server {
         match self.db.node(h.nodeid) {
             // the package root cannot be listed
             Ok(Node::Root) => Self::err(h, EPERM),
-            Ok(Node::PackageNode(p, local)) => match p.node_attr(local) {
+            Ok(Node::InPackage(p, local)) => match p.node_attr(local) {
                 Ok(a) if a.kind == FileKind::Dir => {
                     let mut out = Out::new();
                     out.u64(0)
@@ -784,7 +836,7 @@ impl Server {
             return Self::err(h, EINVAL);
         };
         let (p, local) = match self.db.node(h.nodeid) {
-            Ok(Node::PackageNode(p, local)) => (p, local),
+            Ok(Node::InPackage(p, local)) => (p, local),
             Ok(Node::Root) => return Self::err(h, EPERM),
             Ok(_) => return Self::err(h, ENOTDIR),
             Err(e) => return Self::err(h, Self::errno(&e)),
@@ -872,6 +924,3 @@ fn p_ino(p: &crate::package::Package, local: u32) -> u64 {
 fn cstr(b: &[u8]) -> &[u8] {
     &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
 }
-
-/// Inode of the database root, re-exported for callers building on [`Server`].
-pub const ROOT_INO: u64 = db::ROOT_INO;

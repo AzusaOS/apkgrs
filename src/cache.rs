@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 /// Outcome of [`crate::Db::clean_cache`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheCleanup {
     /// Package files removed.
     pub removed: usize,
