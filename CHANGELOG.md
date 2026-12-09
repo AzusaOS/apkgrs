@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/AzusaOS/apkgrs/compare/v0.0.2...v0.0.3) - 2026-12-09
+
+### Other
+
+- Date tag from git commit time; self-update from the resolved core package
+- Drop an agent worktree committed by mistake; ignore .claude/worktrees
+- a temporary file per save, so concurrent index updates can't tear
+- Tighten the public API so later releases can grow it without breaking
+
 ### Fixed
 
 - Builds from a git checkout bake the commit time in as the date tag (as
