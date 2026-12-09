@@ -110,3 +110,109 @@ pub fn read_password(fd: i32) -> io::Result<String> {
 pub fn read_password(_fd: i32) -> io::Result<String> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
+
+// ---- mounts ------------------------------------------------------------------
+
+/// `ENOTCONN`: what the kernel answers for a FUSE mount whose server is gone.
+#[cfg(feature = "fuse")]
+const ENOTCONN: i32 = 107;
+
+/// Whether `path` is a FUSE mount whose server is gone.
+#[cfg(feature = "fuse")]
+pub fn is_dead_mount(path: &std::path::Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.raw_os_error() == Some(ENOTCONN))
+}
+
+/// Lazily detach whatever is mounted on `path`: directly as root, through
+/// `fusermount -u -z` otherwise.
+#[cfg(feature = "fuse")]
+pub fn detach(path: &std::path::Path) -> io::Result<()> {
+    if oscall::process::linux::effective_user_id() == 0 {
+        return oscall::fs::linux::unmount(
+            path.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path is not valid UTF-8")
+            })?,
+            oscall::fs::linux::UnmountFlags::DETACH,
+        )
+        .map_err(io::Error::from);
+    }
+    for bin in ["fusermount3", "fusermount"] {
+        if let Ok(s) = std::process::Command::new(bin)
+            .arg("-u")
+            .arg("-z")
+            .arg("--")
+            .arg(path)
+            .status()
+            && s.success()
+        {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(format!(
+        "fusermount -u failed on {}",
+        path.display()
+    )))
+}
+
+/// The mounts on `path` (innermost last), as `(fstype, super options)`,
+/// from `/proc/self/mountinfo`; empty if it can't be read.
+#[cfg(feature = "fuse")]
+pub fn mounts_at(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    let want = path.as_os_str().as_encoded_bytes();
+    info.lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let point = left.split(' ').nth(4)?;
+            if unescape_mountinfo(point) != want {
+                return None;
+            }
+            let mut r = right.split(' ');
+            let fstype = r.next()?.to_string();
+            let opts = r.nth(1).unwrap_or("").to_string();
+            Some((fstype, opts))
+        })
+        .collect()
+}
+
+/// mountinfo escapes space, tab, newline and backslash as `\ooo`.
+#[cfg(feature = "fuse")]
+fn unescape_mountinfo(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(all(test, feature = "fuse"))]
+mod tests {
+    #[test]
+    fn mountinfo_escapes() {
+        assert_eq!(
+            super::unescape_mountinfo(r"/pkg/my\040dir\134x"),
+            b"/pkg/my dir\\x"
+        );
+        assert_eq!(super::unescape_mountinfo(r"/a\04"), b"/a\\04");
+        assert_eq!(super::unescape_mountinfo("/pkg/main"), b"/pkg/main");
+    }
+
+    #[test]
+    fn root_is_a_mount_and_not_dead() {
+        assert!(!super::mounts_at(std::path::Path::new("/")).is_empty());
+        assert!(!super::is_dead_mount(std::path::Path::new("/")));
+    }
+}

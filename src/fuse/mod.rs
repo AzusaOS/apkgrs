@@ -30,7 +30,7 @@ use crate::package::FileKind;
 use crate::sys;
 use oscall::event::Interest;
 use oscall::event::unix::poll_entry;
-use oscall::fs::linux::{MountFlags, UnmountFlags};
+use oscall::fs::linux::MountFlags;
 use oscall::process::linux::effective_user_id;
 
 const ENOENT: i32 = 2;
@@ -52,13 +52,6 @@ const MAX_IO: u32 = 128 * 1024;
 const BUF_SIZE: usize = MAX_IO as usize + 64 * 1024;
 /// Entry and attribute cache timeout, seconds.
 const TTL: u64 = 30;
-
-/// How the filesystem was mounted (decides how to unmount).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MountKind {
-    Direct,
-    Fusermount,
-}
 
 /// Mount options.
 #[derive(Debug, Clone)]
@@ -83,7 +76,6 @@ impl Default for MountOptions {
 pub struct Mount {
     dev: Arc<File>,
     mountpoint: PathBuf,
-    kind: MountKind,
     unmounted: AtomicBool,
 }
 
@@ -91,7 +83,6 @@ impl std::fmt::Debug for Mount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mount")
             .field("mountpoint", &self.mountpoint)
-            .field("kind", &self.kind)
             .finish()
     }
 }
@@ -133,7 +124,29 @@ fn path_str(p: &Path) -> io::Result<&str> {
 impl Mount {
     /// Mount a FUSE filesystem on `mountpoint`. As root the kernel mount is
     /// done directly; otherwise `fusermount3` (or `fusermount`) is used.
+    ///
+    /// A dead mount left on `mountpoint` by a daemon that died (the kernel
+    /// answers `ENOTCONN`) is detached first. A live apkg mount there is
+    /// refused rather than mounted over.
     pub fn new(mountpoint: &Path, opts: &MountOptions) -> io::Result<Mount> {
+        if sys::is_dead_mount(mountpoint) {
+            crate::log!(
+                "apkgfs: {} is a dead mount left by a previous daemon, detaching it",
+                mountpoint.display()
+            );
+            sys::detach(mountpoint)?;
+        } else if sys::mounts_at(mountpoint)
+            .iter()
+            .any(|(fstype, _)| fstype == "fuse.apkg")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is already mounted by a running apkg",
+                    mountpoint.display()
+                ),
+            ));
+        }
         std::fs::create_dir_all(mountpoint)?;
         if effective_user_id() == 0 {
             Self::mount_direct(mountpoint, opts)
@@ -168,7 +181,6 @@ impl Mount {
         Ok(Mount {
             dev: Arc::new(dev),
             mountpoint: mountpoint.to_path_buf(),
-            kind: MountKind::Direct,
             unmounted: AtomicBool::new(false),
         })
     }
@@ -213,7 +225,6 @@ impl Mount {
             return Ok(Mount {
                 dev: Arc::new(dev),
                 mountpoint: mountpoint.to_path_buf(),
-                kind: MountKind::Fusermount,
                 unmounted: AtomicBool::new(false),
             });
         }
@@ -237,11 +248,6 @@ impl Mount {
         Ok(Mount {
             dev: Arc::new(dev),
             mountpoint: handoff.mountpoint.clone(),
-            kind: if effective_user_id() == 0 {
-                MountKind::Direct
-            } else {
-                MountKind::Fusermount
-            },
             unmounted: AtomicBool::new(false),
         })
     }
@@ -256,27 +262,7 @@ impl Mount {
         if self.unmounted.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        match self.kind {
-            MountKind::Direct => {
-                oscall::fs::linux::unmount(path_str(&self.mountpoint)?, UnmountFlags::DETACH)
-                    .map_err(io::Error::from)
-            }
-            MountKind::Fusermount => {
-                for bin in ["fusermount3", "fusermount"] {
-                    if let Ok(s) = Command::new(bin)
-                        .arg("-u")
-                        .arg("-z")
-                        .arg("--")
-                        .arg(&self.mountpoint)
-                        .status()
-                        && s.success()
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(io::Error::other("fusermount -u failed"))
-            }
-        }
+        sys::detach(&self.mountpoint)
     }
 }
 

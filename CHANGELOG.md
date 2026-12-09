@@ -24,12 +24,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no answer came (DNS, connect, TLS, timeout, offline) and
   `Error::Status { url, status }` for an unexpected HTTP status, with
   `is_unreachable()`, `status_code()` and constructors for fetchers.
+- Daemon: a dead mount left by a daemon that died (`ENOTCONN`), and the
+  overlay on top of it, are detached at startup instead of failing the
+  mount; a live apkg mount is refused instead of mounted over.
+- Daemon: exits (status 1, after unmounting) when the kernel drops its
+  FUSE connection, so a supervisor restarts it.
+- Self-update runs the candidate's `-version` first and installs it only
+  if it runs and reports its package's date.
 
 ### Fixed
 
 - A long-lived `Db` read package metadata from the index file by path and
   offset, so another process replacing the index made it read the wrong
   bytes. The index is now read through the handle it was loaded from.
+- Overlay mode: the overlay was mounted before the FUSE server answered,
+  so the kernel's statfs of the lower layer failed and the daemon could not
+  start with `<base>/.<db>-rw` present.
 
 ### Changed
 

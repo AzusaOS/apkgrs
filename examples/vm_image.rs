@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Everything comes from the AzusaOS repository through this crate: the
-//! kernel (`sys-kernel.linux.core`), the virtio-net modules
+//! kernel (`sys-kernel.linux.core`), the virtio-net and overlayfs modules
 //! (`sys-kernel.linux.modules`) and a static busybox. The output directory
 //! receives `bzImage` and `initramfs.cpio`, an uncompressed newc archive
 //! with busybox, the modules, the apkg binary as `/sbin/apkg`, the test
@@ -28,7 +28,7 @@ const CHECKED: &[(&str, u64)] = &[
 ];
 
 /// Modules loaded at boot (with their dependencies).
-const MODULES: &[&str] = &["virtio_net.ko"];
+const MODULES: &[&str] = &["virtio_net.ko", "overlay.ko"];
 
 struct Cpio {
     out: Vec<u8>,

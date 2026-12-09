@@ -25,8 +25,7 @@ drop_caches() { sync; echo 3 > /proc/sys/vm/drop_caches; }
 expected() { grep " $1\$" /test/expected.sha256 | cut -d' ' -f1; }
 end() {
     if [ "$FAILS" -ne 0 ]; then
-        echo "---- apkg log (root) ----"; tail -60 "$LOG"
-        [ -f /tmp/apkg-user.log ] && { echo "---- apkg log (user) ----"; tail -30 /tmp/apkg-user.log; }
+        for f in /tmp/apkg*.log; do echo "---- $f ----"; tail -40 "$f"; done
         echo "APKG-VMTEST: FAIL $FAILS"
     else
         echo "APKG-VMTEST: PASS"
@@ -121,7 +120,52 @@ check "user: run python from the user mount" user_python
 kill -TERM "$(apkg_pid 1000)"
 check "user: unmounted on SIGTERM" wait_for 30 sh -c "! grep -q ' $UM fuse' /proc/mounts"
 
+# ---- bad state: live mount, SIGKILL, aborted connection -------------------
+# gone <pid>: exited (a zombie counts)
+gone() { [ ! -d "/proc/$1" ] || [ "$(cut -d' ' -f3 "/proc/$1/stat")" = Z ]; }
+check "state: a second daemon refuses the live mount" sh -c "
+    if timeout 60 apkg -no_self_update -no_ctrl -data $DATA -base /pkg > /tmp/apkg-2nd.log 2>&1; then exit 1; fi
+    grep -q 'already mounted' /tmp/apkg-2nd.log || { cat /tmp/apkg-2nd.log; false; }"
+PID=$(apkg_pid 0)
+kill -TERM "$PID"; wait_for 30 gone "$PID"; wait "$PID" 2>/dev/null
+
+# overlay mode: FUSE on /pkg/.main-ro, overlayfs on /pkg/main
+mkdir -p /pkg/.main-rw
+LOG=/tmp/apkg-overlay.log
+RO=/pkg/.main-ro
+apkg -no_self_update -no_ctrl -data $DATA -base /pkg > $LOG 2>&1 &
+ovmounted() { grep -q " $M overlay" /proc/mounts && mounted $RO; }
+check "overlay: FUSE on $RO, overlay on $M" wait_for 120 ovmounted
+check "overlay: file contents" sha256sum -c -s /test/expected.sha256
+PID=$(apkg_pid 0)
+kill -KILL "$PID"; wait "$PID" 2>/dev/null
+check "sigkill: FUSE mount left dead" sh -c "! stat $RO > /dev/null 2>&1"
+apkg -no_self_update -no_ctrl -data $DATA -base /pkg >> $LOG 2>&1 &
+check "sigkill: restart over the dead mounts serves again" wait_for 120 sha256sum -c -s /test/expected.sha256
+check "sigkill: dead mounts detached, not stacked" sh -c "
+    grep -E ' ($M|$RO) ' /proc/mounts; tail -8 $LOG
+    [ \$(grep -c ' $M ' /proc/mounts) -eq 1 ] && [ \$(grep -c ' $M overlay' /proc/mounts) -eq 1 ] &&
+    [ \$(grep -c ' $RO fuse' /proc/mounts) -eq 1 ] &&
+    grep -q 'dead mount' $LOG && grep -q 'detaching the overlay' $LOG"
+
+PID=$(apkg_pid 0)
+CONN=$(grep " $RO " /proc/self/mountinfo | awk '{print $3}' | cut -d: -f2)
+grep -q fusectl /proc/mounts || mount -t fusectl fusectl /sys/fs/fuse/connections 2>/dev/null
+if [ -n "$CONN" ] && [ -e "/sys/fs/fuse/connections/$CONN/abort" ]; then
+    echo 1 > "/sys/fs/fuse/connections/$CONN/abort"
+    check "abort: daemon exits when its connection is aborted" wait_for 30 gone "$PID"
+    wait "$PID" 2>/dev/null
+    check "abort: logged" log_has "FUSE connection lost"
+    check "abort: overlay and FUSE mount removed" sh -c "! grep -qE ' ($M|$RO) ' /proc/mounts"
+else
+    fail "abort: no /sys/fs/fuse/connections/$CONN/abort (fusectl)"
+fi
+rm -rf /pkg/.main-rw /pkg/.main-work
+
 # ---- shutdown ---------------------------------------------------------------
+LOG=/tmp/apkg-final.log
+apkg -no_self_update -no_ctrl -data $DATA -base /pkg > $LOG 2>&1 &
+check "root: mounted again" wait_for 120 mounted $M
 kill -TERM "$(apkg_pid 0)"
 check "root: unmounted on SIGTERM" wait_for 30 sh -c "! grep -q ' $M fuse' /proc/mounts"
 check "root: daemon exited" wait_for 30 sh -c "! pidof apkg"

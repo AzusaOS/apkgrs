@@ -5,13 +5,14 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use apkg::__private::sys;
 use apkg::fuse::{Handoff, Mount, MountOptions, Server};
 use apkg::{ArchOs, Config, Db, log};
-use oscall::fs::linux::{MountFlags, UnmountFlags};
+use oscall::fs::linux::MountFlags;
 use oscall::process::unix::{Limit, Resource};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
@@ -143,19 +144,59 @@ fn default_paths(root: bool) -> (PathBuf, PathBuf) {
 /// `<base>/.<db>-rw` exists (root only).
 struct Mounted {
     server: Arc<Server>,
-    overlay: Option<PathBuf>,
+    /// The overlay mounted over the FUSE mount, once it is.
+    overlay: Arc<OnceLock<PathBuf>>,
+    /// An overlay still to mount, once the FUSE server is serving.
+    pending: Option<Overlay>,
+}
+
+/// An overlayfs to mount on `target`, over the FUSE mount on `lower`.
+struct Overlay {
+    target: PathBuf,
+    lower: PathBuf,
+    rw: PathBuf,
+    work: PathBuf,
+}
+
+impl Overlay {
+    /// Mount it. The FUSE server must already answer requests: mounting
+    /// queries the lower layer (statfs), which fails while nothing serves.
+    fn mount(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.target)?;
+        let data = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            self.lower.display(),
+            self.rw.display(),
+            self.work.display()
+        );
+        oscall::fs::linux::mount(
+            "overlay",
+            &*self.target.to_string_lossy(),
+            "overlay",
+            MountFlags::NO_ATIME,
+            &data,
+        )?;
+        Ok(())
+    }
 }
 
 /// Take over a mount handed over by a previous process (graceful restart).
 fn adopt(db: &Db, h: &Handoff, base: &Path, name: &str) -> std::io::Result<Mounted> {
     let server = Server::adopt(db.clone(), h)?;
     // the overlay (if any) stays mounted across the exec
-    let overlay = (h.mountpoint() == base.join(format!(".{name}-ro"))).then(|| base.join(name));
+    let overlay = Arc::new(OnceLock::new());
+    if h.mountpoint() == base.join(format!(".{name}-ro")) {
+        let _ = overlay.set(base.join(name));
+    }
     log!(
         "apkgfs: took over FUSE connection on {}",
         h.mountpoint().display()
     );
-    Ok(Mounted { server, overlay })
+    Ok(Mounted {
+        server,
+        overlay,
+        pending: None,
+    })
 }
 
 fn mount(db: &Db, base: &Path, name: &str, root: bool) -> std::io::Result<Mounted> {
@@ -166,38 +207,39 @@ fn mount(db: &Db, base: &Path, name: &str, root: bool) -> std::io::Result<Mounte
     if root && rw.is_dir() {
         let ro = base.join(format!(".{name}-ro"));
         let work = base.join(format!(".{name}-work"));
-        if std::fs::create_dir_all(&ro).is_ok() && std::fs::create_dir_all(&work).is_ok() {
+        // A daemon that died leaves its FUSE mount dead with the overlay on
+        // top of it: detach that overlay before the FUSE mount is replaced
+        // (Mount::new detaches the dead FUSE mount, then creates `ro`). This
+        // comes before touching `ro`, which can't even be stat'ed while dead.
+        if sys::is_dead_mount(&ro) && sys::mounts_at(&target).iter().any(|(t, _)| t == "overlay") {
+            log!(
+                "apkgfs: detaching the overlay on {} left by a previous daemon",
+                target.display()
+            );
+            sys::detach(&target)?;
+        }
+        // a dead `ro` is replaced by Mount::new; otherwise make sure it exists
+        let ro_ok = sys::is_dead_mount(&ro) || std::fs::create_dir_all(&ro).is_ok();
+        if ro_ok && std::fs::create_dir_all(&work).is_ok() {
             fuse_point = ro;
             overlay = Some((rw, work));
         }
     }
     let m = Mount::new(&fuse_point, &MountOptions::default())?;
     let server = Server::new(db.clone(), m);
-    let mut ov = None;
-    if let Some((rw, work)) = overlay {
-        std::fs::create_dir_all(&target)?;
-        let data = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            fuse_point.display(),
-            rw.display(),
-            work.display()
-        );
-        if let Err(e) = oscall::fs::linux::mount(
-            "overlay",
-            &*target.to_string_lossy(),
-            "overlay",
-            MountFlags::NO_ATIME,
-            &data,
-        ) {
-            let _ = server.unmount();
-            return Err(e.into());
-        }
-        ov = Some(target.clone());
+    let pending = overlay.map(|(rw, work)| Overlay {
+        target: target.clone(),
+        lower: fuse_point.clone(),
+        rw,
+        work,
+    });
+    if pending.is_none() {
+        log!("apkgfs: filesystem mounted on {}", target.display());
     }
-    log!("apkgfs: filesystem mounted on {}", target.display());
     Ok(Mounted {
         server,
-        overlay: ov,
+        overlay: Arc::new(OnceLock::new()),
+        pending,
     })
 }
 
@@ -280,7 +322,7 @@ fn main() {
         Some(h) => adopt(&db, h, &base, &opts.db),
         None => mount(&db, &base, &opts.db, root),
     };
-    let mounted = match mounted {
+    let mut mounted = match mounted {
         Ok(m) => m,
         Err(e) => {
             eprintln!("Mount fail: {e}");
@@ -288,12 +330,39 @@ fn main() {
         }
     };
 
-    let srv = mounted.server.clone();
-    let threads = opts.threads;
-    let serve = std::thread::Builder::new()
-        .name("fuse".into())
-        .spawn(move || srv.run(threads))
-        .expect("spawn fuse");
+    // Set before we unmount on purpose: the workers stopping is then
+    // expected. Otherwise the kernel dropped the connection (aborted
+    // through /sys/fs/fuse/connections, or unmounted behind our back), and
+    // a daemon with nothing to serve exits so its supervisor restarts it.
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let serve = {
+        let srv = mounted.server.clone();
+        let overlay = mounted.overlay.clone();
+        let shutting_down = shutting_down.clone();
+        let threads = opts.threads;
+        std::thread::Builder::new()
+            .name("fuse".into())
+            .spawn(move || {
+                srv.run(threads);
+                if !shutting_down.load(Ordering::SeqCst) {
+                    log!("apkgfs: FUSE connection lost, exiting");
+                    teardown(overlay.get().map(PathBuf::as_path), &srv);
+                    std::process::exit(1);
+                }
+            })
+            .expect("spawn fuse")
+    };
+    // the overlay goes on once the FUSE server answers
+    if let Some(ov) = mounted.pending.take() {
+        if let Err(e) = ov.mount() {
+            eprintln!("Mount fail: overlay on {}: {e}", ov.target.display());
+            shutting_down.store(true, Ordering::SeqCst);
+            teardown(None, &mounted.server);
+            std::process::exit(1);
+        }
+        let _ = mounted.overlay.set(ov.target.clone());
+        log!("apkgfs: filesystem mounted on {}", ov.target.display());
+    }
 
     // periodic updates
     {
@@ -365,18 +434,23 @@ fn main() {
     }
 
     log!("apkg: shutting down...");
-    if let Some(ov) = &mounted.overlay
-        && let Err(e) = oscall::fs::linux::unmount(&*ov.to_string_lossy(), UnmountFlags::DETACH)
-            .map_err(std::io::Error::from)
-    {
-        log!("apkg: failed to unmount overlay: {e}");
-    }
-    if let Err(e) = mounted.server.unmount() {
-        log!("apkg: failed to unmount: {e}");
-    }
+    shutting_down.store(true, Ordering::SeqCst);
+    teardown(mounted.overlay.get().map(PathBuf::as_path), &mounted.server);
     // workers exit once the kernel drops the connection; don't hang on it
     std::thread::sleep(Duration::from_millis(200));
     std::process::exit(0);
+}
+
+/// Detach the overlay (if any), then the FUSE mount.
+fn teardown(overlay: Option<&Path>, server: &Server) {
+    if let Some(ov) = overlay
+        && let Err(e) = sys::detach(ov)
+    {
+        log!("apkg: failed to unmount overlay: {e}");
+    }
+    if let Err(e) = server.unmount() {
+        log!("apkg: failed to unmount: {e}");
+    }
 }
 
 // ---- self update ------------------------------------------------------------
@@ -461,6 +535,15 @@ fn check_self_update(core: &Path, exe: &Path, current: &str) -> std::io::Result<
         std::fs::write(&tmp, &candidate)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        // A binary that doesn't run here would take the mount down with it
+        // after the exec; one whose date tag differs from its package's
+        // would reinstall itself every hour. Try it first.
+        let reported = run_version(&tmp)?;
+        if !reported.contains(&format!("({latest})")) {
+            return Err(std::io::Error::other(format!(
+                "azusa.apkg.core {latest} reports {reported:?}, not installing it"
+            )));
+        }
         std::fs::rename(&tmp, exe)
     })();
     if let Err(e) = res {
@@ -468,6 +551,58 @@ fn check_self_update(core: &Path, exe: &Path, current: &str) -> std::io::Result<
         return Err(e);
     }
     Ok(Some(latest))
+}
+
+/// Run `bin -version` and return the first line it prints. Fails if it
+/// doesn't exit successfully within 10 seconds.
+fn run_version(bin: &Path) -> std::io::Result<String> {
+    use std::process::{Command, Stdio};
+    // Another thread forking while `bin` was being written holds a copy of
+    // its write descriptor until that child execs: exec then fails with
+    // ETXTBSY for a moment.
+    let mut tries = 0;
+    let mut child = loop {
+        match Command::new(bin)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => break r?,
+        }
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!(
+                "{} -version did not exit in time",
+                bin.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut out = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        use std::io::Read;
+        let _ = s.read_to_string(&mut out);
+    }
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "{} -version failed ({status})",
+            bin.display()
+        )));
+    }
+    Ok(out.lines().next().unwrap_or("").trim().to_string())
 }
 
 // ---- control socket --------------------------------------------------------
@@ -600,4 +735,101 @@ fn db_status(db: &Db, query: &str) -> (&'static str, String) {
         }
     }
     ("200 OK", out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `/pkg/main` with an `azusa.apkg.core` link to a package whose
+    /// `apkg` is a script printing `reports`.
+    fn fake_core(name: &str, version: &str, reports: &str, marker: bool) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("apkg-selfupdate-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = dir.join("main");
+        let pkg = format!("azusa.apkg.core.{version}.linux.amd64");
+        std::fs::create_dir_all(main.join(&pkg)).unwrap();
+        let marker = if marker {
+            String::from_utf8_lossy(SELF_UPDATE_MARKER).into_owned()
+        } else {
+            String::new()
+        };
+        let script = format!("#!/bin/sh\n# {marker}\necho '{reports}'\n");
+        let bin = main.join(&pkg).join("apkg");
+        std::fs::write(&bin, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&pkg, main.join("azusa.apkg.core")).unwrap();
+        let exe = dir.join("installed-apkg");
+        std::fs::write(&exe, "old").unwrap();
+        (main.join("azusa.apkg.core"), exe)
+    }
+
+    fn leftovers(exe: &Path) -> usize {
+        std::fs::read_dir(exe.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("installed-apkg.")
+            })
+            .count()
+    }
+
+    #[test]
+    fn installs_a_candidate_reporting_its_package_date() {
+        let (core, exe) = fake_core("ok", "20990101000000", "apkg 9.9.9 (20990101000000)", true);
+        let r = check_self_update(&core, &exe, "20261209000000").unwrap();
+        assert_eq!(r.as_deref(), Some("20990101000000"));
+        assert!(
+            std::fs::read_to_string(&exe)
+                .unwrap()
+                .contains("20990101000000")
+        );
+        assert_eq!(leftovers(&exe), 0);
+    }
+
+    #[test]
+    fn refuses_a_candidate_whose_date_differs() {
+        // would otherwise reinstall itself every hour
+        let (core, exe) = fake_core(
+            "mismatch",
+            "20990101000000",
+            "apkg 9.9.9 (20980101000000)",
+            true,
+        );
+        assert!(check_self_update(&core, &exe, "20261209000000").is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        assert_eq!(leftovers(&exe), 0);
+    }
+
+    #[test]
+    fn refuses_a_candidate_that_does_not_run() {
+        let (core, exe) = fake_core("broken", "20990101000000", "x", true);
+        let bin = core
+            .with_file_name("azusa.apkg.core.20990101000000.linux.amd64")
+            .join("apkg");
+        let marker = String::from_utf8_lossy(SELF_UPDATE_MARKER).into_owned();
+        std::fs::write(&bin, format!("#!/bin/sh\n# {marker}\nexit 3\n")).unwrap();
+        assert!(check_self_update(&core, &exe, "20261209000000").is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        assert_eq!(leftovers(&exe), 0);
+    }
+
+    #[test]
+    fn ignores_foreign_and_older_builds() {
+        let (core, exe) = fake_core("foreign", "20990101000000", "apkg (20990101000000)", false);
+        assert_eq!(
+            check_self_update(&core, &exe, "20261209000000").unwrap(),
+            None
+        );
+        let (core, exe) = fake_core("older", "20200101000000", "apkg (20200101000000)", true);
+        assert_eq!(
+            check_self_update(&core, &exe, "20261209000000").unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
 }
