@@ -20,11 +20,12 @@ It ships as three things:
 
 Everything is pure Rust with no C dependencies. The only dependencies are the
 first-party [`rsurl`](https://crates.io/crates/rsurl) (HTTP/TLS),
-[`purecrypto`](https://crates.io/crates/purecrypto) (sha256, ed25519) and
+[`purecrypto`](https://crates.io/crates/purecrypto) (sha256, ed25519),
 [`fstool`](https://crates.io/crates/fstool) (squashfs, with
-[`compcol`](https://crates.io/crates/compcol) for decompression). The FUSE
-server talks to `/dev/fuse` directly, without libfuse, using a handful of raw
-syscalls. Release binaries are built for the libc-free
+[`compcol`](https://crates.io/crates/compcol) for decompression) and, with the
+`fuse` or `tools` feature, [`oscall`](https://crates.io/crates/oscall) (system
+calls without libc). The FUSE server talks to `/dev/fuse` directly, without
+libfuse. Release binaries are built for the libc-free
 `x86_64-unknown-linux-fullrust` target, so they run on any Linux kernel with
 nothing else installed.
 

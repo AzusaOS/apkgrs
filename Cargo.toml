@@ -34,19 +34,22 @@ required-features = ["tools"]
 [features]
 default = []
 # Pure-Rust FUSE server speaking the kernel protocol on /dev/fuse directly
-# (raw syscalls, no libc / libfuse). Linux only.
-fuse = []
+# (raw syscalls through oscall, no libc / libfuse). Linux only.
+fuse = ["dep:oscall"]
 # The `apkg` daemon binary (mounts /pkg/<db>, control socket, signals).
 bin = ["fuse"]
 # Repository tools: package signing (YubiHSM 2 or a key file), the
 # `apkg-convert` (squashfs → .apkg) and `apkg-index` (database export)
 # binaries.
-tools = ["purecrypto/cipher", "purecrypto/kdf", "purecrypto/rng"]
+tools = ["dep:oscall", "purecrypto/cipher", "purecrypto/kdf", "purecrypto/rng"]
 
 [dependencies]
-# All three are first-party pure-Rust crates: no C toolchain, and they build
-# on the libc-free `x86_64-unknown-linux-fullrust` target.
+# All four are first-party pure-Rust crates: no C toolchain, and they build
+# on the libc-free `x86_64-unknown-linux-fullrust` target. oscall (system
+# calls without libc) is only pulled in by the `fuse` and `tools` features,
+# and never appears in the public API.
 fstool = { version = "0.5.4", default-features = false, features = ["squashfs", "gzip"] }
+oscall = { version = "0.1.6", optional = true }
 purecrypto = { version = "0.10.9", default-features = false, features = ["std", "hash", "ec"] }
 rsurl = { version = "0.1.22", default-features = false, features = ["purecrypto-tls"] }
 

@@ -16,7 +16,7 @@ mod abi;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,6 +28,10 @@ use crate::db::{self, Db, Node};
 use crate::error::Error;
 use crate::package::FileKind;
 use crate::sys;
+use oscall::event::Interest;
+use oscall::event::unix::poll_entry;
+use oscall::fs::linux::{MountFlags, UnmountFlags};
+use oscall::process::linux::effective_user_id;
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
@@ -69,7 +73,7 @@ pub struct MountOptions {
 impl Default for MountOptions {
     fn default() -> Self {
         MountOptions {
-            allow_other: sys::geteuid() == 0,
+            allow_other: effective_user_id() == 0,
             fsname: "apkg".into(),
         }
     }
@@ -92,6 +96,35 @@ impl std::fmt::Debug for Mount {
     }
 }
 
+/// `f`'s descriptor, as oscall takes it.
+fn handle(f: &impl AsFd) -> oscall::BorrowedHandle<'_> {
+    f.as_fd().into()
+}
+
+/// Receive one file descriptor passed with SCM_RIGHTS over a unix socket.
+fn recv_fd(sock: &std::os::unix::net::UnixStream) -> io::Result<std::os::fd::OwnedFd> {
+    use oscall::net::unix::recv_with_handles;
+    let sock = oscall::net::BorrowedSocket::from(handle(sock));
+    let mut data = [0u8; 1];
+    let mut fds = [None];
+    let got = loop {
+        let mut bufs = [oscall::io::IoSliceMut::new(&mut data)];
+        match recv_with_handles(&sock, &mut bufs, &mut fds, oscall::net::RecvFlags::empty())
+            .map_err(io::Error::from)
+        {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => break r?,
+        }
+    };
+    match fds[0].take() {
+        Some(fd) if got.len > 0 => Ok(fd.into()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no file descriptor received",
+        )),
+    }
+}
+
 fn path_str(p: &Path) -> io::Result<&str> {
     p.to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mountpoint is not valid UTF-8"))
@@ -102,7 +135,7 @@ impl Mount {
     /// done directly; otherwise `fusermount3` (or `fusermount`) is used.
     pub fn new(mountpoint: &Path, opts: &MountOptions) -> io::Result<Mount> {
         std::fs::create_dir_all(mountpoint)?;
-        if sys::geteuid() == 0 {
+        if effective_user_id() == 0 {
             Self::mount_direct(mountpoint, opts)
         } else {
             Self::mount_fusermount(mountpoint, opts)
@@ -117,14 +150,15 @@ impl Mount {
         let mut data = format!(
             "fd={},rootmode=40000,user_id={},group_id={},max_read={MAX_IO}",
             dev.as_raw_fd(),
-            sys::getuid(),
-            sys::getgid()
+            oscall::process::linux::user_id(),
+            oscall::process::linux::group_id()
         );
         if opts.allow_other {
             data.push_str(",allow_other");
         }
-        let flags = sys::MS_RDONLY | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOATIME;
-        sys::mount(
+        let flags =
+            MountFlags::READ_ONLY | MountFlags::NO_SUID | MountFlags::NO_DEV | MountFlags::NO_ATIME;
+        oscall::fs::linux::mount(
             &opts.fsname,
             path_str(mountpoint)?,
             "fuse.apkg",
@@ -151,7 +185,7 @@ impl Mount {
         let mut last = io::Error::new(io::ErrorKind::NotFound, "fusermount not found");
         for bin in ["fusermount3", "fusermount"] {
             let (ours, theirs) = UnixStream::pair()?;
-            sys::clear_cloexec(theirs.as_raw_fd())?;
+            oscall::io::set_inheritable(handle(&theirs), true)?;
             let child = Command::new(bin)
                 .arg("-o")
                 .arg(&o)
@@ -167,7 +201,7 @@ impl Mount {
                     continue;
                 }
             };
-            let fd = sys::recv_fd(ours.as_raw_fd());
+            let fd = recv_fd(&ours);
             let status = child.wait()?;
             let fd = match fd {
                 Ok(fd) => fd,
@@ -175,8 +209,7 @@ impl Mount {
                     return Err(io::Error::other(format!("{bin} failed ({status}): {e}")));
                 }
             };
-            use std::os::fd::FromRawFd;
-            let dev = unsafe { File::from_raw_fd(fd) };
+            let dev = File::from(fd);
             return Ok(Mount {
                 dev: Arc::new(dev),
                 mountpoint: mountpoint.to_path_buf(),
@@ -200,11 +233,11 @@ impl Mount {
         }
         let dev = unsafe { File::from_raw_fd(handoff.fd) };
         // keep it from leaking into children again
-        sys::set_cloexec(handoff.fd)?;
+        oscall::io::set_inheritable(handle(&dev), false)?;
         Ok(Mount {
             dev: Arc::new(dev),
             mountpoint: handoff.mountpoint.clone(),
-            kind: if sys::geteuid() == 0 {
+            kind: if effective_user_id() == 0 {
                 MountKind::Direct
             } else {
                 MountKind::Fusermount
@@ -224,7 +257,10 @@ impl Mount {
             return Ok(());
         }
         match self.kind {
-            MountKind::Direct => sys::umount(path_str(&self.mountpoint)?, sys::MNT_DETACH),
+            MountKind::Direct => {
+                oscall::fs::linux::unmount(path_str(&self.mountpoint)?, UnmountFlags::DETACH)
+                    .map_err(io::Error::from)
+            }
             MountKind::Fusermount => {
                 for bin in ["fusermount3", "fusermount"] {
                     if let Ok(s) = Command::new(bin)
@@ -321,7 +357,9 @@ impl Server {
     /// Prepare a server; call [`Server::run`] to process requests.
     pub fn new(db: Db, mount: Mount) -> Arc<Server> {
         // Workers read with O_NONBLOCK under the gate (see `worker`).
-        if let Err(e) = sys::set_nonblocking(mount.dev.as_raw_fd(), true) {
+        if let Err(e) =
+            oscall::io::set_nonblocking(handle(&*mount.dev), true).map_err(io::Error::from)
+        {
             crate::log!("apkgfs: cannot make /dev/fuse non-blocking: {e}");
         }
         let s = Arc::new(Server {
@@ -399,6 +437,7 @@ impl Server {
     pub fn graceful_exec(&self, exe: &Path, state_file: &Path) -> io::Error {
         use std::os::unix::process::CommandExt;
         let fd = self.mount.dev.as_raw_fd();
+        let dev = handle(&*self.mount.dev);
         // Stop reading requests and wait for every request being answered.
         // Workers hold the gate across read *and* reply, so once we own it
         // no request is sitting unanswered in this process.
@@ -406,8 +445,8 @@ impl Server {
         let _ = (&self.wake).write(&1u64.to_ne_bytes());
         let _gate = self.gate.write().unwrap();
         let resume = || {
-            let _ = sys::set_cloexec(fd);
-            let _ = sys::set_nonblocking(fd, true);
+            let _ = oscall::io::set_inheritable(dev, false);
+            let _ = oscall::io::set_nonblocking(dev, true);
             let mut b = [0u8; 8];
             let _ = (&self.wake).read(&mut b);
             self.stopping.store(false, Ordering::SeqCst);
@@ -418,9 +457,11 @@ impl Server {
             return e;
         }
         // the next process may be the Go daemon, which reads blocking
-        if let Err(e) = sys::set_nonblocking(fd, false).and_then(|_| sys::clear_cloexec(fd)) {
+        if let Err(e) = oscall::io::set_nonblocking(dev, false)
+            .and_then(|_| oscall::io::set_inheritable(dev, true))
+        {
             resume();
-            return e;
+            return e.into();
         }
         crate::log!(
             "apkgfs: graceful exec to {} (fd={fd}, mount={})",
@@ -470,21 +511,13 @@ impl Server {
 
     fn worker(&self) {
         let mut buf = vec![0u8; BUF_SIZE];
-        let dev = self.mount.dev.as_raw_fd();
+        let (dev, wake) = (handle(&*self.mount.dev), handle(&self.wake));
         loop {
             let mut fds = [
-                sys::PollFd {
-                    fd: dev,
-                    events: sys::POLLIN,
-                    revents: 0,
-                },
-                sys::PollFd {
-                    fd: self.wake.as_raw_fd(),
-                    events: sys::POLLIN,
-                    revents: 0,
-                },
+                poll_entry(&dev, Interest::READABLE),
+                poll_entry(&wake, Interest::READABLE),
             ];
-            if let Err(e) = sys::poll(&mut fds) {
+            if let Err(e) = oscall::event::poll(&mut fds, None).map_err(io::Error::from) {
                 if e.raw_os_error() == Some(EINTR) {
                     continue;
                 }

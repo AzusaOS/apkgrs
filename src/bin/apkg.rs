@@ -11,6 +11,8 @@ use std::time::Duration;
 use apkg::__private::sys;
 use apkg::fuse::{Handoff, Mount, MountOptions, Server};
 use apkg::{ArchOs, Config, Db, log};
+use oscall::fs::linux::{MountFlags, UnmountFlags};
+use oscall::process::unix::{Limit, Resource};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
 
@@ -180,15 +182,15 @@ fn mount(db: &Db, base: &Path, name: &str, root: bool) -> std::io::Result<Mounte
             rw.display(),
             work.display()
         );
-        if let Err(e) = sys::mount(
+        if let Err(e) = oscall::fs::linux::mount(
             "overlay",
-            &target.to_string_lossy(),
+            &*target.to_string_lossy(),
             "overlay",
-            sys::MS_NOATIME,
+            MountFlags::NO_ATIME,
             &data,
         ) {
             let _ = server.unmount();
-            return Err(e);
+            return Err(e.into());
         }
         ov = Some(target.clone());
     }
@@ -197,6 +199,33 @@ fn mount(db: &Db, base: &Path, name: &str, root: bool) -> std::io::Result<Mounte
         server,
         overlay: ov,
     })
+}
+
+/// Raise RLIMIT_NOFILE to `n` (soft and hard). Without the privilege to
+/// raise the hard limit, the soft limit is raised as far as the hard limit
+/// allows. Returns the resulting soft limit.
+fn set_nofile_limit(n: u64) -> std::io::Result<u64> {
+    const EPERM: i32 = 1;
+    let want = Limit {
+        soft: Some(n),
+        hard: Some(n),
+    };
+    match oscall::process::unix::set_limit(Resource::OpenFiles, want) {
+        Ok(()) => Ok(n),
+        Err(e) if e.raw_os_error() == EPERM => {
+            let cur = oscall::process::unix::limit(Resource::OpenFiles)?;
+            let soft = cur.hard.map_or(n, |hard| n.min(hard));
+            oscall::process::unix::set_limit(
+                Resource::OpenFiles,
+                Limit {
+                    soft: Some(soft),
+                    hard: cur.hard,
+                },
+            )?;
+            Ok(soft)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn main() {
@@ -219,13 +248,13 @@ fn main() {
             None
         }
     };
-    match sys::set_nofile_limit(65536) {
+    match set_nofile_limit(65536) {
         Ok(n) if n < 65536 => log!("apkg: file descriptor limit is {n}"),
         Ok(_) => {}
         Err(e) => log!("apkg: failed to raise file descriptor limit: {e}"),
     }
 
-    let root = sys::geteuid() == 0;
+    let root = oscall::process::linux::effective_user_id() == 0;
     let (data, base) = default_paths(root);
     let data = opts.data.clone().unwrap_or(data);
     let base = opts.base.clone().unwrap_or(base);
@@ -337,7 +366,8 @@ fn main() {
 
     log!("apkg: shutting down...");
     if let Some(ov) = &mounted.overlay
-        && let Err(e) = sys::umount(&ov.to_string_lossy(), sys::MNT_DETACH)
+        && let Err(e) = oscall::fs::linux::unmount(&*ov.to_string_lossy(), UnmountFlags::DETACH)
+            .map_err(std::io::Error::from)
     {
         log!("apkg: failed to unmount overlay: {e}");
     }

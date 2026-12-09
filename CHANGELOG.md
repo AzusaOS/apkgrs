@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- System calls go through the first-party `oscall` crate (a private
+  dependency of the `fuse` and `tools` features) instead of hand-written
+  inline assembly; only the signal mask with its signalfd, the eventfd and
+  terminal echo remain as small shims over `oscall::raw`.
+
 ## [0.0.3](https://github.com/AzusaOS/apkgrs/compare/v0.0.2...v0.0.3) - 2026-12-09
 
 ### Other
