@@ -48,7 +48,7 @@ tools = ["dep:oscall", "purecrypto/cipher", "purecrypto/kdf", "purecrypto/rng"]
 # on the libc-free `x86_64-unknown-linux-fullrust` target. oscall (system
 # calls without libc) is only pulled in by the `fuse` and `tools` features,
 # and never appears in the public API.
-fstool = { version = "0.5.4", default-features = false, features = ["squashfs", "gzip"] }
+fstool = { version = "0.5.6", default-features = false, features = ["squashfs", "gzip"] }
 oscall = { version = "0.1.6", optional = true }
 purecrypto = { version = "0.10.9", default-features = false, features = ["std", "hash", "ec"] }
 rsurl = { version = "0.1.23", default-features = false, features = ["purecrypto-tls"] }
