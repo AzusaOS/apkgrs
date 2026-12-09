@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4](https://github.com/AzusaOS/apkgrs/compare/v0.0.3...v0.0.4) - 2026-12-09
+
+### Other
+
+- recover from dead mounts, exit on a lost connection, test-run updates
+- custom fetcher, offline mode, index age, log handler, typed network errors
+- fstool 0.5.6, no more getrandom pin
+- rsurl 0.1.23 (compcol 0.8)
+- keep getrandom at 0.4.3 for the fullrust target
+- Make system calls through oscall instead of inline assembly
+- fstool 0.5.4, purecrypto 0.10.9, rsurl 0.1.22
+
 ### Added
 
 - `Fetcher` trait and `Config::with_fetcher`: download through your own
