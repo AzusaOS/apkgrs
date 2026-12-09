@@ -46,9 +46,9 @@ tools = ["purecrypto/cipher", "purecrypto/kdf", "purecrypto/rng"]
 [dependencies]
 # All three are first-party pure-Rust crates: no C toolchain, and they build
 # on the libc-free `x86_64-unknown-linux-fullrust` target.
-fstool = { version = "0.5.2", default-features = false, features = ["squashfs", "gzip"] }
-purecrypto = { version = "0.10.4", default-features = false, features = ["std", "hash", "ec"] }
-rsurl = { version = "0.1.21", default-features = false, features = ["purecrypto-tls"] }
+fstool = { version = "0.5.4", default-features = false, features = ["squashfs", "gzip"] }
+purecrypto = { version = "0.10.9", default-features = false, features = ["std", "hash", "ec"] }
+rsurl = { version = "0.1.22", default-features = false, features = ["purecrypto-tls"] }
 
 [lints.rust]
 # `fullrust` is the out-of-tree libc-free Linux target our release binaries
