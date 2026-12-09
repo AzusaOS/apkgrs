@@ -13,10 +13,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 use crate::apdb;
 use crate::error::{Error, Result};
-use crate::http;
+use crate::http::{self, Fetcher, Net};
 use crate::json::Value;
 use crate::jwt;
 use crate::ldcache;
@@ -53,6 +54,26 @@ pub struct Config {
     /// [`LATEST_CHANNEL`] ignores pins and always picks the newest version,
     /// as does any channel without pins.
     pub channel: String,
+    /// Start in offline mode: nothing is downloaded, and anything that
+    /// needs the network fails with [`Error::Unreachable`] (kind
+    /// `NotConnected`). See [`Db::set_offline`].
+    pub offline: bool,
+    fetcher: FetcherSlot,
+}
+
+/// The configured [`Fetcher`], if any (`Debug` without requiring it of
+/// the fetcher).
+#[derive(Clone, Default)]
+struct FetcherSlot(Option<Arc<dyn Fetcher>>);
+
+impl std::fmt::Debug for FetcherSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "custom"
+        } else {
+            "default"
+        })
+    }
 }
 
 /// Default release channel.
@@ -70,7 +91,15 @@ impl Config {
             path: path.into(),
             archos: ArchOs::host(),
             channel: DEFAULT_CHANNEL.to_string(),
+            offline: false,
+            fetcher: FetcherSlot::default(),
         }
+    }
+
+    /// Download through `fetcher` instead of the crate's own HTTP client.
+    pub fn with_fetcher(mut self, fetcher: impl Fetcher + 'static) -> Config {
+        self.fetcher = FetcherSlot(Some(Arc::new(fetcher)));
+        self
     }
 }
 
@@ -113,6 +142,7 @@ struct Shared {
     sub_create: Mutex<()>,
     notify: RwLock<Option<NotifyFn>>,
     channel: RwLock<String>,
+    net: Arc<Net>,
 }
 
 /// The database of one platform.
@@ -141,6 +171,7 @@ impl Db {
     pub fn open(cfg: Config) -> Result<Db> {
         std::fs::create_dir_all(&cfg.path)?;
         let channel = RwLock::new(cfg.channel.clone());
+        let net = Arc::new(Net::new(cfg.fetcher.0.clone(), cfg.offline));
         let db = Db {
             shared: Arc::new(Shared {
                 channel,
@@ -151,6 +182,7 @@ impl Db {
                 subs: RwLock::new(HashMap::new()),
                 sub_create: Mutex::new(()),
                 notify: RwLock::new(None),
+                net,
             }),
         };
         let primary = db.shared.cfg.archos;
@@ -239,6 +271,26 @@ impl Db {
         self.primary().version()
     }
 
+    /// When the primary database was last checked against the repository
+    /// successfully (whether or not it changed), by this or any other
+    /// process sharing the data directory; `None` if never. The index's
+    /// age is `SystemTime::now()` minus this.
+    pub fn last_checked(&self) -> Option<SystemTime> {
+        self.primary().last_checked()
+    }
+
+    /// Switch offline mode (see [`Config::offline`]): while on, nothing is
+    /// downloaded and network access fails with [`Error::Unreachable`].
+    /// Cached package blocks and the local index stay usable.
+    pub fn set_offline(&self, offline: bool) {
+        self.shared.net.set_offline(offline);
+    }
+
+    /// Whether offline mode is on.
+    pub fn is_offline(&self) -> bool {
+        self.shared.net.is_offline()
+    }
+
     /// Check every opened database for updates. Returns true if anything
     /// changed.
     pub fn update(&self) -> Result<bool> {
@@ -270,10 +322,11 @@ impl Db {
         let ao = sub.archos;
         let current = sub.version();
 
-        let token = http::get_ok(&self.db_url(ao, "LATEST.jwt"))?;
+        let token = self.shared.net.get_ok(&self.db_url(ao, "LATEST.jwt"))?;
         let token = String::from_utf8_lossy(&token).trim().to_string();
         if token == "NEW" {
             // repository exists but has no database yet
+            sub.store.read().unwrap().mark_checked();
             return Ok(false);
         }
         let t = jwt::verify_db_token(&token)?;
@@ -285,6 +338,7 @@ impl Db {
             .ok_or_else(|| Error::Integrity("invalid version in signed jwt".into()))?
             .to_string();
         if version == current {
+            sub.store.read().unwrap().mark_checked();
             return Ok(false);
         }
 
@@ -295,7 +349,11 @@ impl Db {
                 "apkgdb: Downloading {} database delta to version {version} ...",
                 self.name()
             );
-            match http::get(&self.db_url(ao, &format!("{current}-{version}.bin"))) {
+            match self
+                .shared
+                .net
+                .get(&self.db_url(ao, &format!("{current}-{version}.bin")))
+            {
                 Ok((200, body)) => {
                     data = Some(body);
                     delta = true;
@@ -317,7 +375,9 @@ impl Db {
                     "apkgdb: Downloading {} database version {version} ...",
                     self.name()
                 );
-                http::get_ok(&self.db_url(ao, &format!("{version}.bin")))?
+                self.shared
+                    .net
+                    .get_ok(&self.db_url(ao, &format!("{version}.bin")))?
             }
         };
 
@@ -474,6 +534,7 @@ impl Db {
             p.inodes,
             p.path.clone(),
             format!("{}dist/{}/{}", c.prefix, c.name, http::escape_path(&p.path)),
+            self.shared.net.clone(),
             local_path(&c.path, &c.name, &p.path),
             p.header.clone(),
             p.sig.clone(),
@@ -728,6 +789,12 @@ impl SubDb {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// When this database was last checked against the repository (see
+    /// [`Db::last_checked`]).
+    pub fn last_checked(&self) -> Option<SystemTime> {
+        self.store.read().unwrap().last_checked()
     }
 
     /// Every package record of this database (metadata included).

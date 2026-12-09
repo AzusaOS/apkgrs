@@ -23,6 +23,18 @@
 //! daemon. Everything is pure Rust with no C dependency, and builds for the
 //! libc-free `x86_64-unknown-linux-fullrust` target.
 //!
+//! # Integration
+//!
+//! * Downloads go through a [`Fetcher`]; the default is the crate's own
+//!   client, [`Config::with_fetcher`] substitutes yours. Whatever the
+//!   transport, every database and block is verified before use.
+//! * [`Config::offline`] and [`Db::set_offline`] stop all network access;
+//!   [`Db::last_checked`] says how old the local index is.
+//! * Network failures are [`Error::Unreachable`] (no answer) or
+//!   [`Error::Status`] (an HTTP error status).
+//! * Log lines go to stderr, to a handler set with [`set_logger`], or
+//!   nowhere with [`set_quiet`].
+//!
 //! # Stability
 //!
 //! The public API is what this page documents: the items at the crate root
@@ -77,6 +89,7 @@ mod sign;
 pub use cache::CacheCleanup;
 pub use db::{Config, DEFAULT_CHANNEL, DEFAULT_PREFIX, Db, LATEST_CHANNEL, Lookup, SubDb};
 pub use error::{Error, Result};
+pub use http::{Fetcher, Response};
 pub use json::Value as JsonValue;
 pub use osarch::{Arch, ArchOs, Os};
 pub use package::{Attr, DirEntry, FileKind, Package};
@@ -89,6 +102,10 @@ pub mod __private {
 
     pub fn log_line(args: std::fmt::Arguments<'_>) {
         if crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Some(handler) = crate::LOGGER.read().unwrap().as_ref() {
+            handler(&args.to_string());
             return;
         }
         use std::io::Write;
@@ -133,9 +150,23 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Silence (or re-enable) the crate's log output on stderr.
+/// A log handler (see [`set_logger`]).
+pub type LogHandler = Box<dyn Fn(&str) + Send + Sync>;
+
+static LOGGER: std::sync::RwLock<Option<LogHandler>> = std::sync::RwLock::new(None);
+
+/// Silence (or re-enable) the crate's log output.
 pub fn set_quiet(q: bool) {
     QUIET.store(q, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Send the crate's log lines to `handler` instead of stderr, or back to
+/// stderr with `None`. Lines come without a timestamp or trailing newline,
+/// each prefixed by the component that logged it (`apkgdb:`, `apkgfs:`).
+/// [`set_quiet`] still silences everything. The handler may be called from
+/// any thread, and must not log through this crate itself.
+pub fn set_logger(handler: Option<LogHandler>) {
+    *LOGGER.write().unwrap() = handler;
 }
 
 /// Log a line to stderr, Go `log.Printf` style. Internal.

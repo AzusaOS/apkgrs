@@ -21,6 +21,7 @@ use fstool::fs::EntryKind;
 use fstool::fs::squashfs::Squashfs;
 
 use crate::error::{Error, Result};
+use crate::http::Net;
 use crate::json::Value;
 use crate::remote::RemoteFile;
 
@@ -211,6 +212,7 @@ pub struct Package {
     inodes: u32,
     rel_path: String,
     url: String,
+    net: Arc<Net>,
     local: PathBuf,
     header: Vec<u8>,
     sig: Vec<u8>,
@@ -247,6 +249,7 @@ impl Package {
         inodes: u32,
         rel_path: String,
         url: String,
+        net: Arc<Net>,
         local: PathBuf,
         header: Vec<u8>,
         sig: Vec<u8>,
@@ -261,6 +264,7 @@ impl Package {
             inodes,
             rel_path,
             url,
+            net,
             local,
             header,
             sig,
@@ -291,8 +295,9 @@ impl Package {
         self.size
     }
 
-    /// Number of inodes in the package image.
-    pub(crate) fn inode_count(&self) -> u32 {
+    /// Number of inodes in the package image: the package-local inode
+    /// numbers ([`Attr::ino`], [`DirEntry::ino`]) run from 1 to this.
+    pub fn inode_count(&self) -> u32 {
         self.inodes
     }
 
@@ -321,7 +326,13 @@ impl Package {
         Value::parse(&self.meta).map_err(Error::Format)
     }
 
-    pub(crate) fn start_ino(&self) -> u64 {
+    /// Base of this package's inode range in its [`Db`](crate::Db): the
+    /// symlink from a partial name is `start_ino()`, and package-local inode
+    /// `n` (the root directory is 1) is `start_ino() + n`, so the range is
+    /// `start_ino()..=start_ino() + inode_count()`. Assigned when the
+    /// database first hands the package out, and stable for the life of the
+    /// `Db`; these are the inode numbers the FUSE server exposes.
+    pub fn start_ino(&self) -> u64 {
         self.start_ino.load(Ordering::Acquire)
     }
 
@@ -403,6 +414,7 @@ impl Package {
 
     fn do_open(&self) -> Result<Opened> {
         let remote = Arc::new(RemoteFile::open(
+            self.net.clone(),
             &self.url,
             &self.local,
             &self.header,

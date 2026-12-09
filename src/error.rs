@@ -18,7 +18,26 @@ pub enum Error {
     Integrity(String),
     /// A malformed file or response was received.
     Format(String),
-    /// A network/HTTP failure.
+    /// The repository could not be reached: name resolution, connection,
+    /// TLS or timeout failure, a connection closed mid-response, or offline
+    /// mode. Retrying later may succeed.
+    #[non_exhaustive]
+    Unreachable {
+        /// The URL being fetched.
+        url: String,
+        /// What failed; its [`io::ErrorKind`] tells timeouts, refused
+        /// connections and offline mode (`NotConnected`) apart.
+        source: io::Error,
+    },
+    /// The repository answered with an unexpected HTTP status.
+    #[non_exhaustive]
+    Status {
+        /// The URL being fetched.
+        url: String,
+        /// The HTTP status code.
+        status: u16,
+    },
+    /// Any other HTTP failure (a malformed or short response).
     Http(String),
     /// Error from the squashfs layer.
     Squashfs(String),
@@ -37,6 +56,8 @@ impl fmt::Display for Error {
             Error::Invalid(s) => write!(f, "invalid: {s}"),
             Error::Integrity(s) => write!(f, "integrity check failed: {s}"),
             Error::Format(s) => write!(f, "bad format: {s}"),
+            Error::Unreachable { url, source } => write!(f, "cannot reach {url}: {source}"),
+            Error::Status { url, status } => write!(f, "{url}: HTTP status {status}"),
             Error::Http(s) => write!(f, "http: {s}"),
             Error::Squashfs(s) => write!(f, "squashfs: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
@@ -47,7 +68,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
+            Error::Io(e) | Error::Unreachable { source: e, .. } => Some(e),
             _ => None,
         }
     }
@@ -75,13 +96,57 @@ impl Error {
 }
 
 impl Error {
-    /// Conversion from the HTTP layer (see [`Error::fs`]).
-    pub(crate) fn http(e: rsurl::Error) -> Self {
-        Error::Http(e.to_string())
+    /// Conversion from the HTTP layer (see [`Error::fs`]): transport
+    /// failures become [`Error::Unreachable`], error statuses
+    /// [`Error::Status`].
+    pub(crate) fn http(url: &str, e: rsurl::Error) -> Self {
+        match e {
+            rsurl::Error::Io(source) => Error::unreachable(url, source),
+            rsurl::Error::UnexpectedEof => Error::unreachable(
+                url,
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before the response was complete",
+                ),
+            ),
+            rsurl::Error::Status { code, .. } => Error::bad_status(url, code),
+            other => Error::Http(format!("{url}: {other}")),
+        }
     }
 }
 
 impl Error {
+    /// An [`Error::Unreachable`]: for a custom
+    /// [`Fetcher`](crate::Fetcher) to report that no answer came.
+    pub fn unreachable(url: impl Into<String>, source: io::Error) -> Error {
+        Error::Unreachable {
+            url: url.into(),
+            source,
+        }
+    }
+
+    /// An [`Error::Status`]: the server answered `status` for `url`.
+    pub fn bad_status(url: impl Into<String>, status: u16) -> Error {
+        Error::Status {
+            url: url.into(),
+            status,
+        }
+    }
+
+    /// True when the repository could not be reached at all (see
+    /// [`Error::Unreachable`]), as opposed to answering with an error.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Error::Unreachable { .. })
+    }
+
+    /// The HTTP status of an [`Error::Status`].
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Error::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     /// True when the error means "does not exist".
     pub fn is_not_found(&self) -> bool {
         match self {
@@ -110,5 +175,35 @@ impl Error {
             Error::Unsupported(_) => ENOSYS,
             _ => EIO,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_errors_are_structured() {
+        let e = Error::http(
+            "https://x/",
+            rsurl::Error::Io(io::ErrorKind::TimedOut.into()),
+        );
+        assert!(e.is_unreachable());
+        assert!(
+            matches!(&e, Error::Unreachable { url, source } if url == "https://x/" && source.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(Error::http("u", rsurl::Error::UnexpectedEof).is_unreachable());
+        let e = Error::http(
+            "u",
+            rsurl::Error::Status {
+                code: 503,
+                reason: "x".into(),
+            },
+        );
+        assert_eq!(e.status_code(), Some(503));
+        assert!(!e.is_unreachable());
+        let e = Error::http("u", rsurl::Error::BadResponse("junk".into()));
+        assert!(matches!(e, Error::Http(_)));
+        assert_eq!(Error::bad_status("u", 404).status_code(), Some(404));
     }
 }

@@ -26,6 +26,7 @@ use crate::collate::collated_version;
 use crate::error::{Error, Result};
 use crate::json::Value;
 use crate::ldcache;
+use crate::remote::pio::PFile;
 use crate::sig::{self, Cursor};
 
 const MAGIC: &[u8; 8] = b"APKGRSDB";
@@ -45,10 +46,32 @@ pub struct StoredPackage {
     meta_len: u32,
 }
 
+/// An open index file, read by offset.
+struct Handle(PFile);
+
+impl Handle {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        if self.0.read_at(buf, off)? != buf.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handle")
+    }
+}
+
 /// Loaded index of one database (one name/os/arch).
 #[derive(Debug, Default)]
 pub struct Store {
     file: PathBuf,
+    /// The index file this store was loaded from, kept open: metadata is
+    /// read from it by offset, and another process may rename a new index
+    /// over `file` at any time. The handle keeps reading the loaded one.
+    handle: Option<Handle>,
     /// Version stamp (`YYYYMMDDhhmmss`) of the last applied database; empty
     /// when nothing was ever downloaded.
     pub version: String,
@@ -110,7 +133,9 @@ impl Store {
     }
 
     fn try_load(file: &Path) -> Result<Store> {
-        let data = fs::read(file)?;
+        let mut handle = File::open(file)?;
+        let mut data = Vec::new();
+        handle.read_to_end(&mut data)?;
         if data.len() < MAGIC.len() + 32 || &data[..8] != MAGIC {
             return Err(Error::Format("bad index magic".into()));
         }
@@ -126,6 +151,7 @@ impl Store {
         let version = String::from_utf8_lossy(c.varblob(64)?).into_owned();
         let mut st = Store {
             file: file.to_path_buf(),
+            handle: Some(Handle(PFile::new(handle))),
             version,
             ..Default::default()
         };
@@ -207,11 +233,26 @@ impl Store {
             .map(|&i| self.packages[i].name.as_str())
     }
 
+    /// Record a successful check against the repository: the index file's
+    /// modification time is the last check, shared by every process.
+    pub fn mark_checked(&self) {
+        if let Ok(f) = File::options().write(true).open(&self.file) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// The last successful check (see [`Store::mark_checked`]).
+    pub fn last_checked(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(&self.file).ok()?.modified().ok()
+    }
+
     /// Read a package's raw JSON metadata from disk.
     pub fn read_meta(&self, p: &StoredPackage) -> Result<Vec<u8>> {
-        let mut f = File::open(&self.file)?;
         let mut buf = vec![0u8; p.meta_len as usize];
-        read_exact_at(&mut f, p.meta_off, &mut buf)?;
+        if !buf.is_empty() {
+            let f = self.handle.as_ref().ok_or(Error::NotFound)?;
+            f.read_exact_at(&mut buf, p.meta_off)?;
+        }
         Ok(buf)
     }
 
@@ -222,15 +263,13 @@ impl Store {
 
     /// Every package record (metadata included), in name collation order.
     pub fn records(&self) -> Result<Vec<PackageRecord>> {
-        let mut f = File::open(&self.file).ok();
         let mut out = Vec::with_capacity(self.by_name.len());
         for &i in self.by_name.values() {
             let p = &self.packages[i];
             let mut meta = vec![0u8; p.meta_len as usize];
-            match f.as_mut() {
-                Some(f) => read_exact_at(f, p.meta_off, &mut meta)?,
-                None if p.meta_len > 0 => return Err(Error::Invalid("index file vanished".into())),
-                None => {}
+            if !meta.is_empty() {
+                let f = self.handle.as_ref().ok_or(Error::NotFound)?;
+                f.read_exact_at(&mut meta, p.meta_off)?;
             }
             out.push(PackageRecord {
                 hash: p.hash,
@@ -389,13 +428,6 @@ impl Store {
     }
 }
 
-/// Positional read that works on every target (seek + read).
-pub(crate) fn read_exact_at(f: &mut File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom};
-    f.seek(SeekFrom::Start(off))?;
-    f.read_exact(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +551,45 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_survives_another_process_replacing_the_index() {
+        let dir = std::env::temp_dir().join(format!("apkg-store-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("main.linux.amd64.apkgdb");
+        let mut writer = Store::load(file.clone());
+        writer
+            .merge_and_save(
+                "20200101000000",
+                vec![rec("a.b.core.1.0.linux.amd64", 1)],
+                PinUpdate::Replace(vec![]),
+            )
+            .unwrap();
+        // a long-lived reader, as a Db in another process
+        let reader = Store::load(file.clone());
+        let p = reader.get("a.b.core.1.0.linux.amd64").unwrap();
+        // another process renames a different index over the file
+        let mut other = Store::empty(file.clone());
+        other
+            .merge_and_save(
+                "20200102000000",
+                vec![rec(
+                    "zzzzzzzzzzzz.other.package.with.a.longer.name.9.linux.amd64",
+                    7,
+                )],
+                PinUpdate::Replace(vec![]),
+            )
+            .unwrap();
+        assert_eq!(
+            reader.read_meta(p).unwrap(),
+            b"{\"full_name\":\"a.b.core.1.0.linux.amd64\"}"
+        );
+        assert_eq!(
+            reader.records().unwrap()[0].name,
+            "a.b.core.1.0.linux.amd64"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

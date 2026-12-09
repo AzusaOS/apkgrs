@@ -8,10 +8,10 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
-use crate::http;
+use crate::http::Net;
 use crate::pkgfile::{HEADER_LEN, Header};
 use crate::sig;
 
@@ -32,17 +32,17 @@ struct Blocks {
 }
 
 #[cfg(any(unix, target_os = "fullrust"))]
-mod pio {
+pub(crate) mod pio {
     use std::fs::File;
     use std::io::Result;
     use std::os::unix::fs::FileExt;
 
-    pub(super) struct PFile(File);
+    pub(crate) struct PFile(File);
     impl PFile {
-        pub(super) fn new(f: File) -> Self {
+        pub(crate) fn new(f: File) -> Self {
             PFile(f)
         }
-        pub(super) fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
+        pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
             let mut done = 0;
             while done < buf.len() {
                 match self.0.read_at(&mut buf[done..], off + done as u64)? {
@@ -52,24 +52,24 @@ mod pio {
             }
             Ok(done)
         }
-        pub(super) fn write_at(&self, buf: &[u8], off: u64) -> Result<()> {
+        pub(crate) fn write_at(&self, buf: &[u8], off: u64) -> Result<()> {
             self.0.write_all_at(buf, off)
         }
     }
 }
 
 #[cfg(not(any(unix, target_os = "fullrust")))]
-mod pio {
+pub(crate) mod pio {
     use std::fs::File;
     use std::io::{Read, Result, Seek, SeekFrom, Write};
     use std::sync::Mutex;
 
-    pub(super) struct PFile(Mutex<File>);
+    pub(crate) struct PFile(Mutex<File>);
     impl PFile {
-        pub(super) fn new(f: File) -> Self {
+        pub(crate) fn new(f: File) -> Self {
             PFile(Mutex::new(f))
         }
-        pub(super) fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
+        pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
             let mut f = self.0.lock().unwrap();
             f.seek(SeekFrom::Start(off))?;
             let mut done = 0;
@@ -81,7 +81,7 @@ mod pio {
             }
             Ok(done)
         }
-        pub(super) fn write_at(&self, buf: &[u8], off: u64) -> Result<()> {
+        pub(crate) fn write_at(&self, buf: &[u8], off: u64) -> Result<()> {
             let mut f = self.0.lock().unwrap();
             f.seek(SeekFrom::Start(off))?;
             f.write_all(buf)
@@ -92,6 +92,7 @@ mod pio {
 /// Lazily fetched, verified package file.
 pub struct RemoteFile {
     url: String,
+    net: Arc<Net>,
     file: pio::PFile,
     header: Header,
     /// Length of the squashfs image.
@@ -113,7 +114,9 @@ impl RemoteFile {
     /// Open (creating if needed) the local cache at `local` for the package
     /// at `url`. `raw_header`, `signature` and `meta` come from the signed
     /// database; `hash` is the package id and `size` the `.apkg` file size.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
+        net: Arc<Net>,
         url: &str,
         local: &Path,
         raw_header: &[u8],
@@ -168,7 +171,7 @@ impl RemoteFile {
         let mut table = vec![0u8; header.table_len as usize];
         let n = file.read_at(&mut table, u64::from(header.table_offset))?;
         if n != table.len() || sig::sha256(&table) != header.table_hash {
-            table = http::get_range(
+            table = net.get_range(
                 url,
                 u64::from(header.table_offset),
                 u64::from(header.table_len),
@@ -182,6 +185,7 @@ impl RemoteFile {
 
         Ok(RemoteFile {
             url: url.to_string(),
+            net,
             file,
             header,
             data_len,
@@ -272,7 +276,7 @@ impl RemoteFile {
         let (lstart, llen) = self.block_range(last);
         let len = lstart + llen as u64 - start;
         let off = u64::from(self.header.data_offset) + start;
-        let data = http::get_range(&self.url, off, len)?;
+        let data = self.net.get_range(&self.url, off, len)?;
         let bs = self.header.block_size as usize;
         for (k, chunk) in data.chunks(bs).enumerate() {
             let i = first + k;

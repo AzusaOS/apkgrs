@@ -2,8 +2,8 @@
 //! promises: losing one is a breaking change, so it must fail the build.
 
 use apkg::{
-    Arch, ArchOs, Attr, CacheCleanup, Config, Db, DirEntry, Error, FileKind, JsonValue, Lookup, Os,
-    Package, SubDb,
+    Arch, ArchOs, Attr, CacheCleanup, Config, Db, DirEntry, Error, Fetcher, FileKind, JsonValue,
+    LogHandler, Lookup, Os, Package, Response, SubDb,
 };
 
 const fn send_sync<T: Send + Sync>() {}
@@ -25,6 +25,10 @@ const _: () = {
     send_sync::<CacheCleanup>();
     send_sync::<JsonValue>();
     error::<Error>();
+    send_sync::<Response>();
+    // a fetcher is shared across threads, behind a trait object
+    send_sync::<Box<dyn Fetcher>>();
+    send_sync::<LogHandler>();
 
     clone::<Db>();
     clone::<Config>();
@@ -42,6 +46,8 @@ const _: () = {
     eq::<Attr>();
     eq::<DirEntry>();
     eq::<CacheCleanup>();
+    eq::<Response>();
+    clone::<Response>();
     default::<CacheCleanup>();
 };
 

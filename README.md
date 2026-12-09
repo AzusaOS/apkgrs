@@ -150,6 +150,20 @@ never trimmed on its own; `db.clean_cache(max_age)` deletes the package
 files not used for `max_age` (packages open in the process are kept unless
 idle that long, and are transparently re-fetched if used again).
 
+To integrate it in an application:
+
+* `Config::with_fetcher` routes every download through your own HTTP
+  stack (a `Fetcher`); answers are verified against the signatures anyway.
+* `Config::offline` / `Db::set_offline` stop all network access, and
+  `Db::last_checked()` gives the age of the local index.
+* Network failures are `Error::Unreachable { url, source }` (no answer:
+  DNS, connect, TLS, timeout, offline) or `Error::Status { url, status }`.
+* `apkg::set_logger` sends log lines to a callback instead of stderr.
+
+Several processes may share one data directory: package files only ever
+receive verified blocks, and index updates are atomic renames, read
+through the file each `Db` loaded.
+
 See `examples/browse.rs`:
 
 ```console

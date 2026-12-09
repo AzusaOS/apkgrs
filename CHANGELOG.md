@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Fetcher` trait and `Config::with_fetcher`: download through your own
+  HTTP stack (proxy, authentication, metering, tests). Answers are still
+  verified against the signatures.
+- Offline mode: `Config::offline`, `Db::set_offline`, `Db::is_offline`.
+  Nothing is downloaded; cached blocks and the local index stay usable.
+- `Db::last_checked` / `SubDb::last_checked`: when the index was last
+  checked against the repository, by any process sharing the data
+  directory (the index file's mtime is refreshed on every successful check).
+- `set_logger`: send log lines to a callback instead of stderr.
+- `Package::start_ino` and `Package::inode_count` are public, with the
+  inode numbering documented.
+- Network errors are structured: `Error::Unreachable { url, source }` when
+  no answer came (DNS, connect, TLS, timeout, offline) and
+  `Error::Status { url, status }` for an unexpected HTTP status, with
+  `is_unreachable()`, `status_code()` and constructors for fetchers.
+
+### Fixed
+
+- A long-lived `Db` read package metadata from the index file by path and
+  offset, so another process replacing the index made it read the wrong
+  bytes. The index is now read through the handle it was loaded from.
+
 ### Changed
 
 - System calls go through the first-party `oscall` crate (a private
