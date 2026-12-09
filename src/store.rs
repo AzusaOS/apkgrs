@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apdb::{PackageRecord, Pin};
 use crate::collate::collated_version;
@@ -361,13 +362,27 @@ impl Store {
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = self.file.with_extension("tmp");
-        {
+        // The cache directory may be shared by several processes (or several
+        // `Db`s in one process) updating at once: each writes its own
+        // temporary file, so the rename only ever installs a complete index.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut tmp = self.file.clone().into_os_string();
+        tmp.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = PathBuf::from(tmp);
+        let res = (|| {
             let mut t = File::create(&tmp)?;
             t.write_all(&out)?;
             t.sync_all()?;
+            fs::rename(&tmp, &self.file)
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        fs::rename(&tmp, &self.file)?;
 
         *self = Self::try_load(&self.file)?;
         Ok(added)
@@ -466,6 +481,44 @@ mod tests {
         s.merge_and_save("20200103000000", vec![], PinUpdate::Replace(vec![]))
             .unwrap();
         assert_eq!(s.pins().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_never_install_a_torn_index() {
+        let dir = std::env::temp_dir().join(format!("apkg-store-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("main.linux.amd64.apkgdb");
+        let threads: Vec<_> = (0..8u8)
+            .map(|t| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20u8 {
+                        // every writer is its own Store, as separate processes are
+                        let mut s = Store::load(file.clone());
+                        let recs = (0..50u8)
+                            .map(|k| rec(&format!("p{t}.x{k}.core.1.{i}.linux.amd64"), k))
+                            .collect();
+                        s.merge_and_save(
+                            &format!("2020010100{t:02}{i:02}"),
+                            recs,
+                            PinUpdate::Replace(vec![]),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        Store::try_load(&file).expect("index intact after concurrent saves");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

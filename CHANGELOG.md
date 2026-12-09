@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Several processes (or `Db`s) sharing a cache directory could corrupt
+  each other's index update: they all wrote the same temporary file. Each
+  save now uses its own, so the rename always installs a complete index.
+
 ### Changed
 
 - The public API is now only what is meant to be used: the crate-root
