@@ -393,10 +393,20 @@ fn maintenance(db: &Db, cache_age: Duration) {
 }
 
 fn check_self_update(core: &Path, exe: &Path, current: &str) -> std::io::Result<Option<String>> {
+    // Resolve the link once (`realpath /pkg/main/azusa.apkg.core`): the
+    // version and the binary both come from that exact package directory,
+    // so a database update moving the link in between can't pair one
+    // version's tag with another version's binary.
     let link = std::fs::read_link(core)?;
-    let link = link.to_string_lossy();
-    let latest = link.strip_prefix("azusa.apkg.core.").unwrap_or(&link);
-    let latest = latest.split('.').next().unwrap_or("").to_string();
+    let link = link.to_string_lossy().into_owned();
+    let latest = link
+        .strip_prefix("azusa.apkg.core.")
+        .and_then(|v| v.split('.').next())
+        .filter(|v| v.len() == 14 && v.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|_| !link.contains('/'))
+        .ok_or_else(|| std::io::Error::other(format!("unexpected azusa.apkg.core link: {link}")))?
+        .to_string();
+    let pkg_dir = core.with_file_name(&link);
     match current.cmp(latest.as_str()) {
         std::cmp::Ordering::Equal => return Ok(None),
         std::cmp::Ordering::Greater => {
@@ -405,7 +415,7 @@ fn check_self_update(core: &Path, exe: &Path, current: &str) -> std::io::Result<
         }
         std::cmp::Ordering::Less => {}
     }
-    let candidate = std::fs::read(core.join("apkg"))?;
+    let candidate = std::fs::read(pkg_dir.join("apkg"))?;
     if !candidate
         .windows(SELF_UPDATE_MARKER.len())
         .any(|w| w == SELF_UPDATE_MARKER)

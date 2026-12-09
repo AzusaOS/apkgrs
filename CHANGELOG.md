@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Builds from a git checkout bake the commit time in as the date tag (as
+  Go's `vcs.time` does), instead of `unknown`, which never self-updates.
+  `APKG_DATE_TAG` and `date_tag.txt` still take precedence.
+- The self-updater resolves `azusa.apkg.core` once and reads the binary
+  from that exact versioned directory, so a database update moving the link
+  mid-check can't pair one version's tag with another's binary (the Go
+  updater's TODO). Links that don't carry a 14-digit date are refused.
+
 - Several processes (or `Db`s) sharing a cache directory could corrupt
   each other's index update: they all wrote the same temporary file. Each
   save now uses its own, so the rename always installs a complete index.
