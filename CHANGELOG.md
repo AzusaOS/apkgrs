@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/AzusaOS/apkgrs/compare/v0.0.6...v0.0.7) - 2026-12-10
+
+### Other
+
+- i686/armv7 builds and the bin/apkg self-update fix are unreleased
+- read bin/apkg from the core package, fall back to apkg
+- Release and CI: i686 and armv7 fullrust builds too
+
 ### Changed
 
 - Release binaries for i686 and armv7 too, built with fullrust like x86_64
