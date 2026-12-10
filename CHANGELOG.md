@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Release binaries for i686 and armv7 too, built with fullrust like x86_64
+  and aarch64 (`apkg-<tag>-linux-{i686,armv7}.tar.gz`,
+  `apkg_linux_{386,arm}.bz2`); CI builds every release architecture.
+
+### Fixed
+
+- The self-updater finds the daemon at `bin/apkg` in the core package, as
+  packaged now, and still at `apkg` (the Go layout, which Go daemons read).
+
 ## [0.0.6](https://github.com/AzusaOS/apkgrs/compare/v0.0.5...v0.0.6) - 2026-12-10
 
 ### Other
@@ -33,9 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Release binaries for i686 and armv7 too, built with fullrust like x86_64
-  and aarch64 (`apkg-<tag>-linux-{i686,armv7}.tar.gz`,
-  `apkg_linux_{386,arm}.bz2`); CI builds every release architecture.
 - The daemon cleans its package cache by default: package files not used
   for 30 days are deleted (hourly, and on `SIGHUP`), instead of keeping
   everything forever. A file's age counts from the last time any process
@@ -44,8 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The self-updater finds the daemon at `bin/apkg` in the core package, as
-  packaged now, and still at `apkg` (the Go layout, which Go daemons read).
 - A block the repository serves corrupt no longer causes repeated
   downloads: it is remembered for 10 minutes, during which reads needing it
   fail at once and background filling skips it; the good blocks of the
