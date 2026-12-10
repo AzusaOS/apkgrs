@@ -248,8 +248,9 @@ there) and `VMTEST_TIMEOUT` can be set. CI runs it after the fullrust build.
 
 ## Differences from the Go version
 
-* The local index is a single signed-checksum file (`<db>.<os>.<arch>.apkgdb`),
-  not a bolt database. Existing package caches under `<data>/<db>/` are reused
+* The local index is a single file (`<db>.<os>.<arch>.apkgdb`), not a bolt
+  database: a checksummed head read at open, then the ld.so.cache entries
+  and package metadata, each with its own checksum, read on demand. Existing package caches under `<data>/<db>/` are reused
   as they are, and every block is re-verified on first access.
 * Package blocks are verified against the hash table (a TODO in the Go code).
 * `ld.so.cache` keeps one entry per (soname, flags) pair, so 32-bit and 64-bit

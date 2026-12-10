@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Opening a database reads and checks only the head of the local index
+  (format 3): the package metadata and the ld.so.cache entries, most of
+  the file, are read on demand and each checked against its own sha256,
+  and the head's checksum is computed on another core while it is
+  decoded. `ld.so.cache` is built on first use, not at open. `Db::open`
+  on the main database went from ~28 ms to ~4 ms. Older indexes are
+  still read, and converted once where the cache directory is writable.
+
 ## [0.0.9](https://github.com/AzusaOS/apkgrs/compare/v0.0.8...v0.0.9) - 2026-12-10
 
 ### Other
