@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The self-updater finds the daemon at `bin/apkg` in the core package, as
+  packaged now, and still at `apkg` (the Go layout, which Go daemons read).
 - A block the repository serves corrupt no longer causes repeated
   downloads: it is remembered for 10 minutes, during which reads needing it
   fail at once and background filling skips it; the good blocks of the

@@ -578,7 +578,19 @@ fn check_self_update(core: &Path, exe: &Path, current: &str) -> std::io::Result<
         }
         std::cmp::Ordering::Less => {}
     }
-    let candidate = std::fs::read(pkg_dir.join("apkg"))?;
+    // `bin/apkg` in current packages; `apkg` at the root in the Go layout
+    // (which Go daemons read: packages should carry both)
+    let path = ["bin/apkg", "apkg"]
+        .iter()
+        .map(|p| pkg_dir.join(p))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no bin/apkg or apkg in {}", pkg_dir.display()),
+            )
+        })?;
+    let candidate = std::fs::read(&path)?;
     if !candidate
         .windows(SELF_UPDATE_MARKER.len())
         .any(|w| w == SELF_UPDATE_MARKER)
@@ -848,6 +860,26 @@ mod tests {
                 .contains("20990101000000")
         );
         assert_eq!(leftovers(&exe), 0);
+    }
+
+    #[test]
+    fn finds_the_binary_in_bin_as_packaged_now() {
+        let (core, exe) = fake_core("bin", "20990101000000", "apkg 9.9.9 (20990101000000)", true);
+        let pkg = core.with_file_name("azusa.apkg.core.20990101000000.linux.amd64");
+        std::fs::create_dir(pkg.join("bin")).unwrap();
+        std::fs::rename(pkg.join("apkg"), pkg.join("bin/apkg")).unwrap();
+        let r = check_self_update(&core, &exe, "20261209000000").unwrap();
+        assert_eq!(r.as_deref(), Some("20990101000000"));
+        assert!(
+            std::fs::read_to_string(&exe)
+                .unwrap()
+                .contains("20990101000000")
+        );
+        // neither: an error, nothing installed
+        std::fs::remove_file(pkg.join("bin/apkg")).unwrap();
+        std::fs::write(&exe, "old").unwrap();
+        assert!(check_self_update(&core, &exe, "20261209000000").is_err());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
     }
 
     #[test]
