@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.8](https://github.com/AzusaOS/apkgrs/compare/v0.0.7...v0.0.8) - 2026-12-10
+
+### Other
+
+- Unsigned packages (-load_unsigned); survive panics while serving
+
 ### Added
 
 - Unsigned packages, as the Go daemon's `-load_unsigned`: squashfs images
