@@ -568,6 +568,40 @@ impl Db {
     /// package rewrites its header, so the modification time is the last
     /// time any process opened it). Empty directories left behind are
     /// removed. Only `.apkg` files below `<path>/<db name>/` are touched.
+    /// One step of background downloading: fill in the missing blocks of
+    /// the packages loaded in memory (used recently; see
+    /// [`Db::unload_idle`]), most recently used first, downloading at most
+    /// `max_bytes`. Blocks already on disk are verified along the way.
+    /// Returns `None` when there is nothing to do (every loaded package is
+    /// complete, or held back), else the bytes downloaded (0 when the step
+    /// only verified local blocks). A package that fails is held back for
+    /// a minute, doubling up to an hour, and blocks served corrupt are
+    /// skipped for 10 minutes: nothing is downloaded in a loop. Call it
+    /// while nothing else is reading: the daemon does when its FUSE server
+    /// has been idle for 5 seconds. Filling doesn't count as use.
+    pub fn fill_step(&self, max_bytes: u64) -> Result<Option<u64>> {
+        let mut loaded: Vec<Arc<Package>> = self
+            .shared
+            .packages
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.is_open())
+            .cloned()
+            .collect();
+        loaded.sort_by_key(|p| std::cmp::Reverse(p.last_used()));
+        for p in &loaded {
+            // a package that fails is held back (with a growing delay) and
+            // the others go on
+            match p.fill_step(max_bytes) {
+                Ok(Some(n)) => return Ok(Some(n)),
+                Ok(None) => {}
+                Err(e) => crate::log!("apkgdb: background download of {} failed: {e}", p.name()),
+            }
+        }
+        Ok(None)
+    }
+
     /// Unload from memory the packages not used for `max_idle`, keeping
     /// their cache files: an opened package holds its squashfs index, hash
     /// table and directory caches, which add up when many were touched. The

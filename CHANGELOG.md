@@ -15,6 +15,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them from disk, same inode numbers). The daemon does it every minute for
   packages idle 10 minutes, with no option: its memory no longer grows
   with every package ever touched.
+- Background download of recently used packages, as the Go daemon did
+  through smartremote: `Db::fill_step(max_bytes)` fills in the missing
+  blocks of the packages loaded in memory, most recently used first, and
+  marks a package complete once every block is verified. The daemon runs
+  it in 1 MB steps whenever its filesystem has been idle for 5 seconds
+  (`fuse::Server::idle_time`), so used packages end up fully local and
+  usable offline. Filling doesn't count as use.
+
+### Fixed
+
+- A block the repository serves corrupt no longer causes repeated
+  downloads: it is remembered for 10 minutes, during which reads needing it
+  fail at once and background filling skips it; the good blocks of the
+  same download are kept (they used to be thrown away with it), and a
+  corrupt block in the read-ahead no longer fails a read of good blocks.
+  A package whose background download fails is held back for a minute,
+  doubling up to an hour, while the others go on.
+- Errors raised while reading a package (an integrity failure, a network
+  error) are no longer turned into plain i/o errors when they come back
+  through the squashfs layer, where fstool keeps their type.
 
 ## [0.0.5](https://github.com/AzusaOS/apkgrs/compare/v0.0.4...v0.0.5) - 2026-12-10
 

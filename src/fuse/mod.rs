@@ -19,8 +19,9 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use abi::{FileAttr, InHeader, Out, u32_at, u64_at};
 
@@ -286,6 +287,9 @@ pub struct Server {
     stopping: AtomicBool,
     /// Signalled to wake the workers waiting in `poll`.
     wake: File,
+    /// When the last request was read, in milliseconds since `started`.
+    last_request: AtomicU64,
+    started: Instant,
 }
 
 /// Environment variables carrying a live mount to a new process. The fd
@@ -356,6 +360,8 @@ impl Server {
             gate: RwLock::new(()),
             stopping: AtomicBool::new(false),
             wake: sys::eventfd().expect("eventfd"),
+            last_request: AtomicU64::new(0),
+            started: Instant::now(),
         });
         // push ld.so.cache changes into the kernel page cache
         let weak = Arc::downgrade(&s);
@@ -466,6 +472,13 @@ impl Server {
         err
     }
 
+    /// Time since the kernel last sent a request (or since the server was
+    /// created): how long the filesystem has been idle.
+    pub fn idle_time(&self) -> Duration {
+        let last = Duration::from_millis(self.last_request.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+
     /// The underlying mount.
     pub fn mount(&self) -> &Mount {
         &self.mount
@@ -536,6 +549,8 @@ impl Server {
                     }
                 },
             };
+            self.last_request
+                .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
             let req = &buf[..n];
             let Some(h) = InHeader::parse(req) else {
                 continue;

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,10 @@ use crate::remote::RemoteFile;
 
 /// How long a failed download is remembered before retrying.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// First delay before background filling retries a package that failed.
+const FILL_RETRY_MIN: Duration = Duration::from_secs(60);
+/// Longest delay between background filling retries of a package.
+const FILL_RETRY_MAX: Duration = Duration::from_secs(3600);
 
 /// Kind of a filesystem node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +225,12 @@ pub struct Package {
     start_ino: AtomicU64,
     /// Last access, seconds since the Unix epoch (0: never).
     last_used: AtomicU64,
+    /// Every block of the local file was verified present (background
+    /// filling is done); survives unloading, reset when the file is evicted.
+    complete: AtomicBool,
+    /// Background filling after a failure: not before `.0`; `.1` is the
+    /// next delay (doubling up to an hour, reset on success).
+    fill_backoff: Mutex<(Option<Instant>, Duration)>,
     state: Mutex<State>,
 }
 
@@ -271,6 +281,8 @@ impl Package {
             meta,
             start_ino: AtomicU64::new(0),
             last_used: AtomicU64::new(0),
+            complete: AtomicBool::new(false),
+            fill_backoff: Mutex::new((None, FILL_RETRY_MIN)),
             state: Mutex::new(State::Closed),
         }
     }
@@ -353,9 +365,6 @@ impl Package {
         matches!(*self.state.lock().unwrap(), State::Open(_))
     }
 
-    /// Drop the local cache file if the package was not used since
-    /// `cutoff`, closing it first. The next access reopens it and fetches
-    /// again.
     /// Unload the package from memory if it was not used since `cutoff`:
     /// its squashfs index, hash table and node caches are dropped, the
     /// cache file stays, and the next access reopens it from disk (inode
@@ -370,6 +379,54 @@ impl Package {
         true
     }
 
+    /// One step of background filling (see [`Db::fill_step`](crate::Db::fill_step)):
+    /// `None` when there is nothing to do (not loaded, or complete), else
+    /// the bytes downloaded (0 when the step only verified local blocks).
+    /// Does not count as use: an idle package still gets unloaded.
+    ///
+    /// A failure (network, missing file) holds the package back from
+    /// filling for a minute, doubling up to an hour; blocks served corrupt
+    /// are skipped for a while (see `remote`), so neither makes it
+    /// download in a loop.
+    pub(crate) fn fill_step(&self, max_download: u64) -> Result<Option<u64>> {
+        if self.complete.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let (Some(until), _) = *self.fill_backoff.lock().unwrap()
+            && Instant::now() < until
+        {
+            return Ok(None);
+        }
+        let o = match &*self.state.lock().unwrap() {
+            State::Open(o) => o.clone(),
+            _ => return Ok(None),
+        };
+        let f = match o.remote.fill(max_download, 16 << 20) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut b = self.fill_backoff.lock().unwrap();
+                let delay = b.1;
+                *b = (
+                    Some(Instant::now() + delay),
+                    (delay * 2).min(FILL_RETRY_MAX),
+                );
+                return Err(e);
+            }
+        };
+        *self.fill_backoff.lock().unwrap() = (None, FILL_RETRY_MIN);
+        if f.complete {
+            self.complete.store(true, Ordering::Relaxed);
+            crate::log!("apkgdb: {} is fully downloaded", self.name);
+        }
+        if f.stalled {
+            return Ok(None);
+        }
+        Ok(Some(f.downloaded))
+    }
+
+    /// Drop the local cache file if the package was not used since
+    /// `cutoff`, closing it first. The next access reopens it and fetches
+    /// again.
     pub(crate) fn evict_if_idle(&self, cutoff: SystemTime) -> Result<Evict> {
         let mut st = self.state.lock().unwrap();
         if let Some(t) = self.last_used()
@@ -389,6 +446,7 @@ impl Package {
                     return Ok(Evict::Kept);
                 }
                 std::fs::remove_file(&self.local)?;
+                self.complete.store(false, Ordering::Relaxed);
                 Evict::Removed(crate::cache::disk_usage(&m))
             }
             Ok(_) => return Ok(Evict::Kept),

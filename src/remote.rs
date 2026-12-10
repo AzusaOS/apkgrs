@@ -6,9 +6,11 @@
 //! the transport does not need to be trusted and a damaged or partial local
 //! cache heals itself.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::http::Net;
@@ -21,6 +23,9 @@ const MAX_RUN_BYTES: u64 = 16 << 20;
 const MIN_READAHEAD: u64 = 512 << 10;
 /// Read-ahead ceiling; it doubles on each sequential miss up to this.
 const MAX_READAHEAD: u64 = 8 << 20;
+/// A block the repository served corrupt is not downloaded again for this
+/// long: reads needing it fail at once, background filling skips it.
+const BAD_BLOCK_RETRY: Duration = Duration::from_secs(600);
 
 struct Blocks {
     /// One flag per block: verified present in the local file.
@@ -29,6 +34,36 @@ struct Blocks {
     next_seq: usize,
     /// Current read-ahead window, bytes.
     readahead: u64,
+    /// Background filling: every block before this one is verified.
+    fill_pos: usize,
+    /// Blocks that failed verification when downloaded, with when they may
+    /// be tried again.
+    bad: HashMap<usize, Instant>,
+}
+
+impl Blocks {
+    /// Whether block `i` was served corrupt recently (see [`BAD_BLOCK_RETRY`]).
+    fn is_bad(&mut self, i: usize) -> bool {
+        match self.bad.get(&i) {
+            Some(until) if Instant::now() < *until => true,
+            Some(_) => {
+                self.bad.remove(&i);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Outcome of one [`RemoteFile::fill`] step.
+pub(crate) struct Fill {
+    /// Bytes downloaded by this step.
+    pub(crate) downloaded: u64,
+    /// Every block is now present and verified.
+    pub(crate) complete: bool,
+    /// Nothing more can be done for now: what is missing was served
+    /// corrupt recently.
+    pub(crate) stalled: bool,
 }
 
 #[cfg(any(unix, target_os = "fullrust"))]
@@ -194,6 +229,8 @@ impl RemoteFile {
                 verified: vec![false; blocks],
                 next_seq: usize::MAX,
                 readahead: MIN_READAHEAD,
+                fill_pos: 0,
+                bad: HashMap::new(),
             }),
         })
     }
@@ -241,6 +278,9 @@ impl RemoteFile {
                 i += 1;
                 continue;
             }
+            if st.is_bad(i) {
+                return Err(self.bad_block(i));
+            }
             // block i is missing: fetch a run of missing blocks starting
             // here, extended past `last` by the read-ahead window, which
             // grows while access stays sequential.
@@ -255,7 +295,7 @@ impl RemoteFile {
             let mut end = i;
             while end < limit {
                 let next = end + 1;
-                if st.verified[next] {
+                if st.verified[next] || st.is_bad(next) {
                     break;
                 }
                 if self.local_ok(next, &mut buf)? {
@@ -264,32 +304,44 @@ impl RemoteFile {
                 }
                 end = next;
             }
-            self.fetch(i, end, &mut st.verified)?;
+            self.fetch(i, end, &mut st)?;
             st.next_seq = end + 1;
+            // only the blocks asked for must be good; a corrupt block in the
+            // read-ahead is left for whoever needs it
+            if let Some(k) = (i..=end.min(last)).find(|&k| !st.verified[k]) {
+                return Err(self.bad_block(k));
+            }
             i = end + 1;
         }
         Ok(())
     }
 
-    fn fetch(&self, first: usize, last: usize, verified: &mut [bool]) -> Result<()> {
+    fn bad_block(&self, i: usize) -> Error {
+        Error::Integrity(format!("block {i} of {} failed verification", self.url))
+    }
+
+    /// Download blocks `first..=last`; the ones that verify are written and
+    /// marked verified, the others are marked bad (see [`BAD_BLOCK_RETRY`]).
+    fn fetch(&self, first: usize, last: usize, st: &mut Blocks) -> Result<()> {
         let (start, _) = self.block_range(first);
         let (lstart, llen) = self.block_range(last);
         let len = lstart + llen as u64 - start;
-        let off = u64::from(self.header.data_offset) + start;
-        let data = self.net.get_range(&self.url, off, len)?;
+        let base = u64::from(self.header.data_offset);
+        let data = self.net.get_range(&self.url, base + start, len)?;
         let bs = self.header.block_size as usize;
         for (k, chunk) in data.chunks(bs).enumerate() {
             let i = first + k;
-            if sig::sha256(chunk) != self.hashes[i] {
-                return Err(Error::Integrity(format!(
-                    "block {i} of {} failed verification",
-                    self.url
-                )));
+            if sig::sha256(chunk) == self.hashes[i] {
+                self.file.write_at(chunk, base + start + (k * bs) as u64)?;
+                st.verified[i] = true;
+            } else {
+                crate::log!(
+                    "apkgdb: block {i} of {} failed verification, not retrying it for {} s",
+                    self.url,
+                    BAD_BLOCK_RETRY.as_secs()
+                );
+                st.bad.insert(i, Instant::now() + BAD_BLOCK_RETRY);
             }
-        }
-        self.file.write_at(&data, off)?;
-        for v in &mut verified[first..=last] {
-            *v = true;
         }
         Ok(())
     }
@@ -315,6 +367,71 @@ impl RemoteFile {
             )));
         }
         Ok(len)
+    }
+
+    /// One step of background filling: verify the blocks already on disk
+    /// from where the last step stopped (at most `max_verify` bytes), and
+    /// download the next run of missing blocks (at most `max_download`
+    /// bytes). Read-ahead state is left alone: this is not a reader.
+    pub(crate) fn fill(&self, max_download: u64, max_verify: u64) -> Result<Fill> {
+        let mut st = self.blocks.lock().unwrap();
+        let n = self.hashes.len();
+        let bs = u64::from(self.header.block_size);
+        let mut buf = Vec::new();
+        let mut checked = 0u64;
+        while st.fill_pos < n && st.verified[st.fill_pos] {
+            st.fill_pos += 1;
+        }
+        let mut i = st.fill_pos;
+        while i < n {
+            if st.verified[i] || st.is_bad(i) {
+                i += 1;
+                continue;
+            }
+            if checked >= max_verify {
+                return Ok(Fill {
+                    downloaded: 0,
+                    complete: false,
+                    stalled: false,
+                });
+            }
+            checked += bs;
+            if self.local_ok(i, &mut buf)? {
+                st.verified[i] = true;
+                i += 1;
+                continue;
+            }
+            // block i is missing: download the run of missing blocks after it
+            let limit = (i + self.blocks_in(max_download) - 1).min(n - 1);
+            let mut end = i;
+            while end < limit {
+                let next = end + 1;
+                if st.verified[next] || st.is_bad(next) {
+                    break;
+                }
+                if self.local_ok(next, &mut buf)? {
+                    st.verified[next] = true;
+                    break;
+                }
+                end = next;
+            }
+            self.fetch(i, end, &mut st)?;
+            let (start, _) = self.block_range(i);
+            let (lstart, llen) = self.block_range(end);
+            let complete = st.verified.iter().all(|&v| v);
+            return Ok(Fill {
+                downloaded: lstart + llen as u64 - start,
+                complete,
+                stalled: false,
+            });
+        }
+        let complete = st.verified[st.fill_pos.min(n)..].iter().all(|&v| v);
+        Ok(Fill {
+            downloaded: 0,
+            complete,
+            // whatever is missing was served corrupt recently
+            stalled: !complete,
+        })
     }
 
     /// Fetch and verify the whole image (e.g. to pre-cache a package).

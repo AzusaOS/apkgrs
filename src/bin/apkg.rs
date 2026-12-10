@@ -20,6 +20,11 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
 const UNLOAD_IDLE: Duration = Duration::from_secs(600);
 /// How often idle packages are looked for.
 const UNLOAD_INTERVAL: Duration = Duration::from_secs(60);
+/// Missing blocks of loaded packages are downloaded once the filesystem
+/// has been idle this long...
+const FILL_AFTER_IDLE: Duration = Duration::from_secs(5);
+/// ...this much at a time, checking for activity between steps.
+const FILL_STEP: u64 = 1 << 20;
 
 /// Build date tag (`YYYYMMDDhhmmss`), or `unknown`; see build.rs.
 const DATE_TAG: &str = env!("APKG_DATE_TAG");
@@ -400,6 +405,16 @@ fn main() {
             .expect("spawn unloader");
     }
 
+    // background download: fill in recently used packages while idle
+    {
+        let db = db.clone();
+        let srv = mounted.server.clone();
+        std::thread::Builder::new()
+            .name("filler".into())
+            .spawn(move || background_fill(&db, &srv))
+            .expect("spawn filler");
+    }
+
     if opts.ctrl {
         listen_ctrl(db.clone(), if root { 100 } else { 10000 });
     }
@@ -460,6 +475,26 @@ fn main() {
     // workers exit once the kernel drops the connection; don't hang on it
     std::thread::sleep(Duration::from_millis(200));
     std::process::exit(0);
+}
+
+/// Download the missing blocks of recently used packages, a step at a time,
+/// whenever the filesystem has been idle for [`FILL_AFTER_IDLE`].
+fn background_fill(db: &Db, srv: &Server) {
+    loop {
+        if srv.idle_time() < FILL_AFTER_IDLE {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        match db.fill_step(FILL_STEP) {
+            Ok(Some(_)) => {}
+            // every loaded package is complete
+            Ok(None) => std::thread::sleep(FILL_AFTER_IDLE),
+            Err(e) => {
+                log!("apkgdb: background download failed: {e}");
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+    }
 }
 
 /// Detach the overlay (if any), then the FUSE mount.

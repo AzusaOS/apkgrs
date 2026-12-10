@@ -76,10 +76,20 @@ impl std::error::Error for Error {
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        if e.kind() == io::ErrorKind::NotFound {
-            // keep the io error: callers matching NotFound should use `is_not_found`
-            return Error::Io(e);
+        // Our own errors cross the squashfs layer wrapped in an io::Error
+        // (package reads go through fstool's block device): unwrap them, so
+        // an integrity failure stays one.
+        // fstool's file reader wraps its own error around it once more.
+        if e.get_ref()
+            .is_some_and(|i| i.is::<Error>() || i.is::<fstool::Error>())
+        {
+            let inner = e.into_inner().unwrap();
+            return match inner.downcast::<Error>() {
+                Ok(own) => *own,
+                Err(inner) => Error::fs(*inner.downcast::<fstool::Error>().unwrap()),
+            };
         }
+        // NotFound stays an io error: callers should use `is_not_found`
         Error::Io(e)
     }
 }
@@ -89,7 +99,7 @@ impl Error {
     /// fstool is not a public dependency).
     pub(crate) fn fs(e: fstool::Error) -> Self {
         match e {
-            fstool::Error::Io(e) => Error::Io(e),
+            fstool::Error::Io(e) => Error::from(e),
             other => Error::Squashfs(other.to_string()),
         }
     }
@@ -205,5 +215,19 @@ mod tests {
         let e = Error::http("u", rsurl::Error::BadResponse("junk".into()));
         assert!(matches!(e, Error::Http(_)));
         assert_eq!(Error::bad_status("u", 404).status_code(), Some(404));
+    }
+
+    #[test]
+    fn own_errors_come_back_out_of_io_errors() {
+        let wrapped = io::Error::other(Error::Integrity("block 3".into()));
+        assert!(matches!(Error::from(wrapped), Error::Integrity(m) if m == "block 3"));
+        let through_fstool = fstool::Error::Io(io::Error::other(Error::bad_status("u", 503)));
+        assert_eq!(Error::fs(through_fstool).status_code(), Some(503));
+        let twice = io::Error::other(fstool::Error::Io(io::Error::other(Error::Integrity(
+            "block 4".into(),
+        ))));
+        assert!(matches!(Error::from(twice), Error::Integrity(m) if m == "block 4"));
+        let plain = io::Error::from(io::ErrorKind::NotFound);
+        assert!(Error::from(plain).is_not_found());
     }
 }
