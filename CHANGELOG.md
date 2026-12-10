@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The control socket's status shows the daemon's version and build date
   (`Daemon: apkg 0.0.9 (20261210…)`), to see which machines run what.
 
+### Performance
+
+- Reads of cached blocks no longer wait while another reader (or background
+  filling) downloads or verifies a block of the same package; concurrent
+  readers of one missing block download it once. Reopening a cached package
+  writes nothing.
+
 ## [0.0.8](https://github.com/AzusaOS/apkgrs/compare/v0.0.7...v0.0.8) - 2026-12-10
 
 ### Other

@@ -21,10 +21,19 @@ fn idle_packages_unload_and_reopen() {
     assert_eq!(db.unload_idle(Duration::ZERO), 1);
     assert!(!p.is_open());
     assert!(p.local_path().exists());
+    let mtime = || {
+        std::fs::metadata(p.local_path())
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = mtime();
     // reopened transparently, same data and inode numbers
     assert_eq!(p.read_file("/.ld.so.conf").unwrap(), first);
     assert!(p.is_open());
     assert_eq!(p.start_ino(), ino);
+    // all was cached: reopening wrote nothing
+    assert_eq!(mtime(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

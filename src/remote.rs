@@ -5,11 +5,18 @@
 //! table (whose own hash is in the signed header) before it is served, so
 //! the transport does not need to be trusted and a damaged or partial local
 //! cache heals itself.
+//!
+//! Concurrency: reading blocks already verified takes no lock (an atomic
+//! bitset). Hashing local blocks and downloading are done without holding
+//! the state lock: the blocks being worked on are claimed as in flight, so
+//! a second reader of the same block waits for the first one's result
+//! instead of downloading it again, while readers of other blocks proceed.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -28,9 +35,43 @@ const MAX_READAHEAD: u64 = 8 << 20;
 /// long: reads needing it fail at once, background filling skips it.
 const BAD_BLOCK_RETRY: Duration = Duration::from_secs(600);
 
+/// One bit per block, readable without a lock. Bits are only ever set:
+/// a block once verified stays so for the life of the [`RemoteFile`].
+struct Bits(Box<[AtomicU64]>);
+
+impl Bits {
+    fn new(n: usize) -> Bits {
+        Bits((0..n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.0[i / 64].load(Ordering::Acquire) & (1 << (i % 64)) != 0
+    }
+
+    /// Set bit `i`; the block's bytes must be in the file before.
+    fn set(&self, i: usize) {
+        self.0[i / 64].fetch_or(1 << (i % 64), Ordering::Release);
+    }
+
+    /// Whether bits `first..=last` are all set.
+    fn all(&self, first: usize, last: usize) -> bool {
+        let (fw, lw) = (first / 64, last / 64);
+        (fw..=lw).all(|w| {
+            let lo = if w == fw { first % 64 } else { 0 };
+            let hi = if w == lw { last % 64 } else { 63 };
+            let mask = (u64::MAX >> (63 - hi)) & (u64::MAX << lo);
+            self.0[w].load(Ordering::Acquire) & mask == mask
+        })
+    }
+}
+
+/// Mutable state of a [`RemoteFile`], under its lock.
 struct Blocks {
-    /// One flag per block: verified present in the local file.
-    verified: Vec<bool>,
+    /// One flag per block: claimed by a thread that is checking or
+    /// downloading it (see [`Claim`]).
+    busy: Vec<bool>,
+    /// Threads waiting for claimed blocks (on [`RemoteFile::cond`]).
+    waiters: usize,
     /// Block right after the last fetched run (sequential detection).
     next_seq: usize,
     /// Current read-ahead window, bytes.
@@ -52,6 +93,79 @@ impl Blocks {
                 false
             }
             None => false,
+        }
+    }
+}
+
+/// Blocks `lo..hi`, claimed in flight by the current thread: others wanting
+/// them wait. Dropping it (error, panic) releases what is left and wakes
+/// the waiters, who then check the blocks again.
+///
+/// Must not be dropped while the state lock is held: release it with
+/// [`Claim::release`] instead.
+struct Claim<'a> {
+    rf: &'a RemoteFile,
+    lo: usize,
+    hi: usize,
+}
+
+impl<'a> Claim<'a> {
+    /// Claim block `i`, which must be free.
+    fn new(rf: &'a RemoteFile, st: &mut Blocks, i: usize) -> Claim<'a> {
+        debug_assert!(!st.busy[i]);
+        st.busy[i] = true;
+        Claim {
+            rf,
+            lo: i,
+            hi: i + 1,
+        }
+    }
+
+    /// Extend the claim over the blocks after it, up to `limit`, while they
+    /// are missing, free and not known bad.
+    fn extend(&mut self, st: &mut Blocks, limit: usize) {
+        while self.hi <= limit {
+            let j = self.hi;
+            if self.rf.verified.get(j) || st.busy[j] || st.is_bad(j) {
+                break;
+            }
+            st.busy[j] = true;
+            self.hi += 1;
+        }
+    }
+
+    /// Release the claimed blocks from `hi` on.
+    fn truncate(&mut self, st: &mut Blocks, hi: usize) {
+        if hi < self.hi {
+            st.busy[hi..self.hi].fill(false);
+            self.hi = hi;
+            if st.waiters > 0 {
+                self.rf.cond.notify_all();
+            }
+        }
+    }
+
+    /// Release the claimed blocks before `lo`.
+    fn advance(&mut self, st: &mut Blocks, lo: usize) {
+        if lo > self.lo {
+            st.busy[self.lo..lo].fill(false);
+            self.lo = lo;
+            if st.waiters > 0 {
+                self.rf.cond.notify_all();
+            }
+        }
+    }
+
+    fn release(&mut self, st: &mut Blocks) {
+        self.truncate(st, self.lo);
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.hi > self.lo {
+            let mut st = self.rf.blocks.lock_or_recover();
+            self.release(&mut st);
         }
     }
 }
@@ -134,7 +248,13 @@ pub struct RemoteFile {
     /// Length of the squashfs image.
     data_len: u64,
     hashes: Vec<[u8; 32]>,
+    /// One bit per block: verified present in the local file.
+    verified: Bits,
     blocks: Mutex<Blocks>,
+    /// Signalled whenever claimed blocks are released.
+    cond: Condvar,
+    /// Hash of a full block of zeros (what a missing block reads as).
+    zero_hash: OnceLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for RemoteFile {
@@ -144,6 +264,18 @@ impl std::fmt::Debug for RemoteFile {
             .field("data_len", &self.data_len)
             .finish()
     }
+}
+
+/// Write `data` at `off` unless the file already holds exactly it, so
+/// reopening a cached package writes nothing.
+fn write_if_changed(file: &pio::PFile, data: &[u8], off: u64, fresh: bool) -> Result<()> {
+    if !fresh {
+        let mut cur = vec![0u8; data.len()];
+        if file.read_at(&mut cur, off)? == data.len() && cur == data {
+            return Ok(());
+        }
+    }
+    Ok(file.write_at(data, off)?)
 }
 
 impl RemoteFile {
@@ -184,28 +316,36 @@ impl RemoteFile {
             .create(true)
             .truncate(false)
             .open(local)?;
-        if f.metadata()?.len() != size {
+        let old_len = f.metadata()?.len();
+        if old_len != size {
             f.set_len(size)?;
         }
+        // a new (or emptied) file holds nothing worth comparing
+        let fresh = old_len == 0;
         let file = pio::PFile::new(f);
 
         // Keep the local copy a complete, valid .apkg: header, metadata,
-        // signature and hash table are written up front.
-        file.write_at(raw_header, 0)?;
+        // signature and hash table are written up front (when not there
+        // already).
+        write_if_changed(&file, raw_header, 0, fresh)?;
         if let Some(meta) = meta
             && meta.len() == header.meta_len as usize
             && sig::sha256(meta) == header.meta_hash
         {
-            file.write_at(meta, u64::from(header.meta_offset))?;
+            write_if_changed(&file, meta, u64::from(header.meta_offset), fresh)?;
         }
         if (header.sig_offset as usize) >= HEADER_LEN
             && u64::from(header.sig_offset) + signature.len() as u64 <= data_off
         {
-            file.write_at(signature, u64::from(header.sig_offset))?;
+            write_if_changed(&file, signature, u64::from(header.sig_offset), fresh)?;
         }
 
         let mut table = vec![0u8; header.table_len as usize];
-        let n = file.read_at(&mut table, u64::from(header.table_offset))?;
+        let n = if fresh {
+            0
+        } else {
+            file.read_at(&mut table, u64::from(header.table_offset))?
+        };
         if n != table.len() || sig::sha256(&table) != header.table_hash {
             table = net.get_range(
                 url,
@@ -218,22 +358,40 @@ impl RemoteFile {
             file.write_at(&table, u64::from(header.table_offset))?;
         }
         let hashes = table.as_chunks::<32>().0.to_vec();
+        Ok(RemoteFile::with_parts(
+            net, url, file, header, data_len, hashes,
+        ))
+    }
 
-        Ok(RemoteFile {
+    /// A remote file over `file`, whose header and hash table are trusted.
+    fn with_parts(
+        net: Arc<Net>,
+        url: &str,
+        file: pio::PFile,
+        header: Header,
+        data_len: u64,
+        hashes: Vec<[u8; 32]>,
+    ) -> RemoteFile {
+        let blocks = hashes.len();
+        RemoteFile {
             url: url.to_string(),
             net,
             file,
             header,
             data_len,
             hashes,
+            verified: Bits::new(blocks),
             blocks: Mutex::new(Blocks {
-                verified: vec![false; blocks],
+                busy: vec![false; blocks],
+                waiters: 0,
                 next_seq: usize::MAX,
                 readahead: MIN_READAHEAD,
                 fill_pos: 0,
                 bad: HashMap::new(),
             }),
-        })
+            cond: Condvar::new(),
+            zero_hash: OnceLock::new(),
+        }
     }
 
     /// Size of the squashfs image.
@@ -247,6 +405,10 @@ impl RemoteFile {
         (start, (self.data_len - start).min(bs) as usize)
     }
 
+    fn lock(&self) -> MutexGuard<'_, Blocks> {
+        self.blocks.lock_or_recover()
+    }
+
     /// Check block `i` of the local file against the hash table.
     fn local_ok(&self, i: usize, buf: &mut Vec<u8>) -> Result<bool> {
         let (start, len) = self.block_range(i);
@@ -254,32 +416,72 @@ impl RemoteFile {
         let n = self
             .file
             .read_at(buf, u64::from(self.header.data_offset) + start)?;
-        Ok(n == len && sig::sha256(buf) == self.hashes[i])
+        if n != len {
+            return Ok(false);
+        }
+        // a block never downloaded reads as zeros (sparse file): telling
+        // that apart is much cheaper than hashing it
+        if len == self.header.block_size as usize
+            && buf.chunks(64).all(|c| c.iter().fold(0, |a, &b| a | b) == 0)
+        {
+            let zero = self.zero_hash.get_or_init(|| sig::sha256(buf));
+            return Ok(*zero == self.hashes[i]);
+        }
+        Ok(sig::sha256(buf) == self.hashes[i])
     }
 
     fn blocks_in(&self, bytes: u64) -> usize {
         (bytes / u64::from(self.header.block_size)).max(1) as usize
     }
 
+    /// Wait until block `i` is not claimed by another thread; `None` when
+    /// it turned out verified.
+    fn wait_free<'a>(&'a self, i: usize) -> Option<MutexGuard<'a, Blocks>> {
+        let mut st = self.lock();
+        loop {
+            if self.verified.get(i) {
+                return None;
+            }
+            if !st.busy[i] {
+                return Some(st);
+            }
+            st.waiters += 1;
+            st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+            st.waiters -= 1;
+        }
+    }
+
     /// Make blocks `first..=last` present and verified.
     fn ensure(&self, first: usize, last: usize) -> Result<()> {
-        let mut st = self.blocks.lock_or_recover();
-        if st.verified[first..=last].iter().all(|&v| v) {
+        if self.verified.all(first, last) {
             return Ok(());
         }
         let mut buf = Vec::new();
         let mut i = first;
         while i <= last {
-            if st.verified[i] {
+            let Some(mut st) = self.wait_free(i) else {
                 i += 1;
                 continue;
+            };
+            // check what is there locally, up to the first missing block
+            let mut claim = Claim::new(self, &mut st, i);
+            claim.extend(&mut st, last);
+            drop(st);
+            let mut j = i;
+            while j < claim.hi && self.local_ok(j, &mut buf)? {
+                self.verified.set(j);
+                j += 1;
             }
-            if self.local_ok(i, &mut buf)? {
-                st.verified[i] = true;
-                i += 1;
+            let mut st = self.lock();
+            if j == claim.hi {
+                claim.release(&mut st);
+                i = j;
                 continue;
             }
+            claim.advance(&mut st, j);
+            i = j;
             if st.is_bad(i) {
+                claim.release(&mut st);
                 return Err(self.bad_block(i));
             }
             // block i is missing: fetch a run of missing blocks starting
@@ -293,23 +495,12 @@ impl RemoteFile {
             let limit = (last + self.blocks_in(st.readahead))
                 .min(self.hashes.len() - 1)
                 .min(i + self.blocks_in(MAX_RUN_BYTES) - 1);
-            let mut end = i;
-            while end < limit {
-                let next = end + 1;
-                if st.verified[next] || st.is_bad(next) {
-                    break;
-                }
-                if self.local_ok(next, &mut buf)? {
-                    st.verified[next] = true;
-                    break;
-                }
-                end = next;
-            }
-            self.fetch(i, end, &mut st)?;
-            st.next_seq = end + 1;
+            claim.extend(&mut st, limit);
+            drop(st);
+            let end = self.fetch_run(claim, &mut buf, true)?;
             // only the blocks asked for must be good; a corrupt block in the
             // read-ahead is left for whoever needs it
-            if let Some(k) = (i..=end.min(last)).find(|&k| !st.verified[k]) {
+            if let Some(k) = (i..=end.min(last)).find(|&k| !self.verified.get(k)) {
                 return Err(self.bad_block(k));
             }
             i = end + 1;
@@ -321,30 +512,66 @@ impl RemoteFile {
         Error::Integrity(format!("block {i} of {} failed verification", self.url))
     }
 
-    /// Download blocks `first..=last`; the ones that verify are written and
-    /// marked verified, the others are marked bad (see [`BAD_BLOCK_RETRY`]).
-    fn fetch(&self, first: usize, last: usize, st: &mut Blocks) -> Result<()> {
+    /// Download the run of blocks `claim` starts with: its first block is
+    /// missing locally, the run stops before the first of the others found
+    /// present (which is marked verified). Blocks that verify are written
+    /// and marked verified, the others are marked bad (see
+    /// [`BAD_BLOCK_RETRY`]). `seq`: a reader, for sequential detection.
+    /// Returns the last block of the run.
+    fn fetch_run(&self, mut claim: Claim<'_>, buf: &mut Vec<u8>, seq: bool) -> Result<usize> {
+        let (first, hi) = (claim.lo, claim.hi);
+        let mut last = first;
+        while last + 1 < hi {
+            let next = last + 1;
+            if self.local_ok(next, buf)? {
+                self.verified.set(next);
+                break;
+            }
+            last = next;
+        }
+        if last + 1 < hi {
+            claim.truncate(&mut self.lock(), last + 1);
+        }
+        let bad = self.fetch(first, last);
+        let mut st = self.lock();
+        let bad = bad.inspect_err(|_| claim.release(&mut st))?;
+        let until = Instant::now() + BAD_BLOCK_RETRY;
+        for i in bad {
+            st.bad.insert(i, until);
+        }
+        if seq {
+            st.next_seq = last + 1;
+        }
+        claim.release(&mut st);
+        Ok(last)
+    }
+
+    /// Download blocks `first..=last`, which the caller has claimed; the
+    /// ones that verify are written and marked verified, the others are
+    /// returned.
+    fn fetch(&self, first: usize, last: usize) -> Result<Vec<usize>> {
         let (start, _) = self.block_range(first);
         let (lstart, llen) = self.block_range(last);
         let len = lstart + llen as u64 - start;
         let base = u64::from(self.header.data_offset);
         let data = self.net.get_range(&self.url, base + start, len)?;
         let bs = self.header.block_size as usize;
+        let mut bad = Vec::new();
         for (k, chunk) in data.chunks(bs).enumerate() {
             let i = first + k;
             if sig::sha256(chunk) == self.hashes[i] {
                 self.file.write_at(chunk, base + start + (k * bs) as u64)?;
-                st.verified[i] = true;
+                self.verified.set(i);
             } else {
                 crate::log!(
                     "apkgdb: block {i} of {} failed verification, not retrying it for {} s",
                     self.url,
                     BAD_BLOCK_RETRY.as_secs()
                 );
-                st.bad.insert(i, Instant::now() + BAD_BLOCK_RETRY);
+                bad.push(i);
             }
         }
-        Ok(())
+        Ok(bad)
     }
 
     /// Read squashfs image bytes at `offset`; returns bytes read (short only
@@ -373,19 +600,27 @@ impl RemoteFile {
     /// One step of background filling: verify the blocks already on disk
     /// from where the last step stopped (at most `max_verify` bytes), and
     /// download the next run of missing blocks (at most `max_download`
-    /// bytes). Read-ahead state is left alone: this is not a reader.
+    /// bytes). Read-ahead state is left alone: this is not a reader, and
+    /// blocks readers are working on are left to them.
     pub(crate) fn fill(&self, max_download: u64, max_verify: u64) -> Result<Fill> {
-        let mut st = self.blocks.lock_or_recover();
         let n = self.hashes.len();
         let bs = u64::from(self.header.block_size);
         let mut buf = Vec::new();
         let mut checked = 0u64;
-        while st.fill_pos < n && st.verified[st.fill_pos] {
+        // blocks skipped because a reader has them
+        let mut skipped = false;
+        let mut st = self.lock();
+        while st.fill_pos < n && self.verified.get(st.fill_pos) {
             st.fill_pos += 1;
         }
         let mut i = st.fill_pos;
         while i < n {
-            if st.verified[i] || st.is_bad(i) {
+            if self.verified.get(i) || st.is_bad(i) {
+                i += 1;
+                continue;
+            }
+            if st.busy[i] {
+                skipped = true;
                 i += 1;
                 continue;
             }
@@ -397,41 +632,35 @@ impl RemoteFile {
                 });
             }
             checked += bs;
+            let mut claim = Claim::new(self, &mut st, i);
+            drop(st);
             if self.local_ok(i, &mut buf)? {
-                st.verified[i] = true;
+                self.verified.set(i);
+                st = self.lock();
+                claim.release(&mut st);
                 i += 1;
                 continue;
             }
             // block i is missing: download the run of missing blocks after it
-            let limit = (i + self.blocks_in(max_download) - 1).min(n - 1);
-            let mut end = i;
-            while end < limit {
-                let next = end + 1;
-                if st.verified[next] || st.is_bad(next) {
-                    break;
-                }
-                if self.local_ok(next, &mut buf)? {
-                    st.verified[next] = true;
-                    break;
-                }
-                end = next;
-            }
-            self.fetch(i, end, &mut st)?;
+            st = self.lock();
+            claim.extend(&mut st, (i + self.blocks_in(max_download) - 1).min(n - 1));
+            drop(st);
+            let end = self.fetch_run(claim, &mut buf, false)?;
             let (start, _) = self.block_range(i);
             let (lstart, llen) = self.block_range(end);
-            let complete = st.verified.iter().all(|&v| v);
             return Ok(Fill {
                 downloaded: lstart + llen as u64 - start,
-                complete,
+                complete: self.verified.all(0, n - 1),
                 stalled: false,
             });
         }
-        let complete = st.verified[st.fill_pos.min(n)..].iter().all(|&v| v);
+        let complete = st.fill_pos >= n || self.verified.all(st.fill_pos, n - 1);
         Ok(Fill {
             downloaded: 0,
             complete,
-            // whatever is missing was served corrupt recently
-            stalled: !complete,
+            // whatever is missing was served corrupt recently (unless a
+            // reader is busy with it)
+            stalled: !complete && !skipped,
         })
     }
 
@@ -445,5 +674,384 @@ impl RemoteFile {
             i = last + 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{Fetcher, Response};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const BS: usize = 4096;
+
+    /// Serves `data` from memory; can be held, made to fail or panic, and
+    /// corrupt one block.
+    #[derive(Default)]
+    struct Mem {
+        data: Vec<u8>,
+        requests: AtomicUsize,
+        /// While set, requests wait (see `open_gate`).
+        held: Mutex<bool>,
+        gate: Condvar,
+        /// Requests currently waiting on the gate.
+        waiting: AtomicUsize,
+        /// Next request: 1 errors, 2 panics.
+        fail_next: AtomicUsize,
+        corrupt_block: Option<usize>,
+    }
+
+    impl Mem {
+        fn hold(&self) {
+            *self.held.lock().unwrap() = true;
+        }
+        fn open_gate(&self) {
+            *self.held.lock().unwrap() = false;
+            self.gate.notify_all();
+        }
+        fn wait_for_waiting(&self, n: usize) {
+            let t = Instant::now();
+            while self.waiting.load(Ordering::SeqCst) < n {
+                assert!(t.elapsed() < Duration::from_secs(10), "no request came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Fetcher for Mem {
+        fn get(&self, url: &str, range: Option<(u64, u64)>) -> Result<Response> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut held = self.held.lock().unwrap();
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                while *held {
+                    held = self.gate.wait(held).unwrap();
+                }
+                self.waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+            match self.fail_next.swap(0, Ordering::SeqCst) {
+                1 => {
+                    return Err(Error::unreachable(
+                        url,
+                        std::io::Error::other("test failure"),
+                    ));
+                }
+                2 => panic!("fetcher panics"),
+                _ => {}
+            }
+            let (o, l) = range.unwrap();
+            let (o, l) = (o as usize, l as usize);
+            let mut body = self.data[o..o + l].to_vec();
+            if let Some(b) = self.corrupt_block
+                && (o..o + l).contains(&(b * BS))
+            {
+                body[b * BS - o] ^= 0xff;
+            }
+            Ok(Response::new(206, body))
+        }
+    }
+
+    fn data(len: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    struct Fixture {
+        rf: Arc<RemoteFile>,
+        mem: Arc<Mem>,
+        path: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    /// A remote file of `blocks` blocks of [`BS`] bytes (the last one
+    /// short), with its local cache at `name` (reused if `keep`).
+    fn fixture(name: &str, blocks: usize, mem: Mem, keep: bool) -> Fixture {
+        let mut mem = mem;
+        mem.data = data(blocks * BS - 100);
+        let mem = Arc::new(mem);
+        let path =
+            std::env::temp_dir().join(format!("apkg-remote-test-{}-{name}", std::process::id()));
+        if !keep {
+            let _ = fs::remove_file(&path);
+        }
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        f.set_len(mem.data.len() as u64).unwrap();
+        let hashes: Vec<[u8; 32]> = mem.data.chunks(BS).map(sig::sha256).collect();
+        let header = Header {
+            flags: 0,
+            created: 0,
+            created_nsec: 0,
+            meta_offset: 0,
+            meta_len: 0,
+            meta_hash: [0; 32],
+            table_offset: 0,
+            table_len: hashes.len() as u32 * 32,
+            table_hash: [0; 32],
+            sig_offset: 0,
+            data_offset: 0,
+            block_size: BS as u32,
+        };
+        let net = Arc::new(Net::new(Some(mem.clone()), false));
+        let rf = RemoteFile::with_parts(
+            net,
+            "mem://pkg",
+            pio::PFile::new(f),
+            header,
+            mem.data.len() as u64,
+            hashes,
+        );
+        Fixture {
+            rf: Arc::new(rf),
+            mem,
+            path,
+        }
+    }
+
+    fn read(rf: &RemoteFile, block: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; 100];
+        rf.read_at((block * BS) as u64, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn expect(f: &Fixture, block: usize) -> Vec<u8> {
+        f.mem.data[block * BS..block * BS + 100].to_vec()
+    }
+
+    /// Run `f` on a thread; fail if it takes more than a few seconds.
+    fn promptly<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let t = std::thread::spawn(f);
+        let start = Instant::now();
+        while !t.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5), "blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.join().unwrap()
+    }
+
+    #[test]
+    fn bits() {
+        let b = Bits::new(200);
+        assert!(!b.all(0, 0));
+        for i in 3..=130 {
+            b.set(i);
+        }
+        assert!(b.all(3, 130) && b.all(64, 127) && b.all(63, 64) && b.all(5, 5));
+        assert!(!b.all(2, 130) && !b.all(3, 131) && !b.all(0, 199));
+        assert!(b.get(3) && !b.get(2) && !b.get(131));
+    }
+
+    #[test]
+    fn reads_fetch_verify_and_cache() {
+        let f = fixture("basic", 300, Mem::default(), false);
+        assert_eq!(read(&f.rf, 5).unwrap(), expect(&f, 5));
+        assert_eq!(f.mem.requests(), 1);
+        // within the read-ahead: no new request
+        assert_eq!(read(&f.rf, 6).unwrap(), expect(&f, 6));
+        assert_eq!(f.mem.requests(), 1);
+        // the last, short block
+        let mut buf = vec![0u8; BS];
+        let n = f.rf.read_at((299 * BS) as u64, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &f.mem.data[299 * BS..]);
+        f.rf.fetch_all().unwrap();
+        assert!(f.rf.verified.all(0, 299));
+        // a new instance over the same file re-verifies it locally
+        let g = fixture("basic", 300, Mem::default(), true);
+        g.rf.net.set_offline(true);
+        g.rf.fetch_all().unwrap();
+        assert_eq!(read(&g.rf, 200).unwrap(), expect(&g, 200));
+        assert_eq!(g.mem.requests(), 0);
+    }
+
+    #[test]
+    fn concurrent_readers_of_a_missing_block_download_it_once() {
+        let f = fixture("once", 300, Mem::default(), false);
+        f.mem.hold();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let rf = f.rf.clone();
+                std::thread::spawn(move || read(&rf, 10))
+            })
+            .collect();
+        f.mem.wait_for_waiting(1);
+        std::thread::sleep(Duration::from_millis(50));
+        f.mem.open_gate();
+        for t in threads {
+            assert_eq!(t.join().unwrap().unwrap(), expect(&f, 10));
+        }
+        assert_eq!(f.mem.requests(), 1);
+    }
+
+    #[test]
+    fn cached_reads_are_not_blocked_by_a_slow_fetch() {
+        let f = fixture("slow", 1000, Mem::default(), false);
+        read(&f.rf, 0).unwrap();
+        f.mem.hold();
+        let slow = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || read(&rf, 900)
+        });
+        f.mem.wait_for_waiting(1);
+        // a cached block reads at once
+        let rf = f.rf.clone();
+        assert_eq!(promptly(move || read(&rf, 0)).unwrap(), expect(&f, 0));
+        // a block elsewhere is downloaded alongside
+        let other = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || read(&rf, 400)
+        });
+        f.mem.wait_for_waiting(2);
+        assert!(!slow.is_finished());
+        f.mem.open_gate();
+        assert_eq!(slow.join().unwrap().unwrap(), expect(&f, 900));
+        assert_eq!(other.join().unwrap().unwrap(), expect(&f, 400));
+        assert_eq!(f.mem.requests(), 3);
+    }
+
+    #[test]
+    fn background_fill_does_not_block_readers() {
+        let f = fixture("fillslow", 300, Mem::default(), false);
+        read(&f.rf, 299).unwrap();
+        f.mem.hold();
+        let filler = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || rf.fill(64 << 10, 1 << 20).map(|s| s.downloaded)
+        });
+        f.mem.wait_for_waiting(1);
+        let rf = f.rf.clone();
+        assert_eq!(promptly(move || read(&rf, 299)).unwrap(), expect(&f, 299));
+        f.mem.open_gate();
+        assert_eq!(filler.join().unwrap().unwrap(), 64 << 10);
+    }
+
+    fn failed_fetch_releases_waiters(mode: usize) {
+        let f = fixture(&format!("fail{mode}"), 300, Mem::default(), false);
+        f.mem.fail_next.store(mode, Ordering::SeqCst);
+        f.mem.hold();
+        let first = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || read(&rf, 10)
+        });
+        f.mem.wait_for_waiting(1);
+        let second_started = Arc::new(AtomicBool::new(false));
+        let second = std::thread::spawn({
+            let (rf, started) = (f.rf.clone(), second_started.clone());
+            move || {
+                started.store(true, Ordering::SeqCst);
+                read(&rf, 10)
+            }
+        });
+        while !second_started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        // the second reader waits for the first instead of downloading
+        assert_eq!(f.mem.requests(), 1);
+        f.mem.open_gate();
+        match mode {
+            1 => assert!(first.join().unwrap().is_err()),
+            _ => assert!(first.join().is_err(), "the fetcher panics"),
+        }
+        // then downloads it itself
+        assert_eq!(second.join().unwrap().unwrap(), expect(&f, 10));
+        assert_eq!(f.mem.requests(), 2);
+        assert!(f.rf.lock().busy.iter().all(|&b| !b));
+    }
+
+    #[test]
+    fn failed_fetch_releases_waiters_error() {
+        failed_fetch_releases_waiters(1);
+    }
+
+    #[test]
+    fn failed_fetch_releases_waiters_panic() {
+        failed_fetch_releases_waiters(2);
+    }
+
+    #[test]
+    fn corrupt_block_fails_at_once_and_is_not_downloaded_again() {
+        let mem = Mem {
+            corrupt_block: Some(12),
+            ..Mem::default()
+        };
+        let f = fixture("corrupt", 300, mem, false);
+        // in the read-ahead of a good read: left for whoever needs it
+        assert_eq!(read(&f.rf, 10).unwrap(), expect(&f, 10));
+        assert_eq!(f.mem.requests(), 1);
+        for _ in 0..3 {
+            let e = read(&f.rf, 12).unwrap_err();
+            assert!(e.to_string().contains("failed verification"), "{e}");
+        }
+        assert_eq!(f.mem.requests(), 1);
+        // around it, all is fine
+        assert_eq!(read(&f.rf, 13).unwrap(), expect(&f, 13));
+        // background filling skips it, then stalls on it
+        let mut steps = 0;
+        loop {
+            let s = f.rf.fill(64 << 10, 1 << 20).unwrap();
+            if s.stalled {
+                assert!(!s.complete);
+                break;
+            }
+            steps += 1;
+            assert!(steps < 1000);
+        }
+        let before = f.mem.requests();
+        assert!(read(&f.rf, 12).is_err());
+        assert!(f.rf.fill(64 << 10, 1 << 20).unwrap().stalled);
+        assert_eq!(f.mem.requests(), before);
+        // once the delay is over, it is tried again
+        f.rf.lock().bad.insert(12, Instant::now());
+        assert!(read(&f.rf, 12).is_err());
+        assert_eq!(f.mem.requests(), before + 1);
+    }
+
+    #[test]
+    fn fill_completes_and_skips_blocks_readers_have() {
+        let f = fixture("fill", 300, Mem::default(), false);
+        f.mem.hold();
+        let reader = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || read(&rf, 0)
+        });
+        f.mem.wait_for_waiting(1);
+        // the blocks the reader is downloading are skipped
+        let filler = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || rf.fill(64 << 10, 1 << 20).map(|s| s.downloaded)
+        });
+        f.mem.wait_for_waiting(2);
+        f.mem.open_gate();
+        assert_eq!(reader.join().unwrap().unwrap(), expect(&f, 0));
+        assert_eq!(filler.join().unwrap().unwrap(), 64 << 10);
+        let mut steps = 0;
+        while !f.rf.fill(64 << 10, 1 << 20).unwrap().complete {
+            steps += 1;
+            assert!(steps < 1000);
+        }
+        assert!(f.rf.verified.all(0, 299));
+        f.rf.net.set_offline(true);
+        assert_eq!(read(&f.rf, 250).unwrap(), expect(&f, 250));
     }
 }
