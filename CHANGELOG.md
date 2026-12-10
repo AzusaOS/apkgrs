@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/AzusaOS/apkgrs/compare/v0.0.9...v0.0.10) - 2026-12-10
+
+### Other
+
+- changelog, readme: index format 3
+- Index format 3: open reads and checks only the head; lazy ld.so.cache
+
 ### Performance
 
 - Opening a database reads and checks only the head of the local index
