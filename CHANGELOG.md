@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Idle packages are unloaded from memory: `Db::unload_idle(max_idle)`
+  drops the squashfs index, hash table and directory caches of packages
+  unused that long, keeping their cache files (the next access reopens
+  them from disk, same inode numbers). The daemon does it every minute for
+  packages idle 10 minutes, with no option: its memory no longer grows
+  with every package ever touched.
+
 ## [0.0.5](https://github.com/AzusaOS/apkgrs/compare/v0.0.4...v0.0.5) - 2026-12-10
 
 ### Other

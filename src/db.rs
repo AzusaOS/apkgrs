@@ -568,6 +568,30 @@ impl Db {
     /// package rewrites its header, so the modification time is the last
     /// time any process opened it). Empty directories left behind are
     /// removed. Only `.apkg` files below `<path>/<db name>/` are touched.
+    /// Unload from memory the packages not used for `max_idle`, keeping
+    /// their cache files: an opened package holds its squashfs index, hash
+    /// table and directory caches, which add up when many were touched. The
+    /// next access reopens one from disk, without downloading anything, and
+    /// its inode numbers stay the same. Returns how many were unloaded. The
+    /// daemon runs this every minute with a 10-minute idle limit.
+    pub fn unload_idle(&self, max_idle: std::time::Duration) -> usize {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(max_idle)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let instances: Vec<Arc<Package>> = self
+            .shared
+            .packages
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        instances
+            .iter()
+            .filter(|p| p.unload_if_idle(cutoff))
+            .count()
+    }
+
     pub fn clean_cache(&self, max_age: std::time::Duration) -> Result<crate::cache::CacheCleanup> {
         use crate::cache;
         let cutoff = std::time::SystemTime::now()

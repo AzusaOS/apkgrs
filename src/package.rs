@@ -356,6 +356,20 @@ impl Package {
     /// Drop the local cache file if the package was not used since
     /// `cutoff`, closing it first. The next access reopens it and fetches
     /// again.
+    /// Unload the package from memory if it was not used since `cutoff`:
+    /// its squashfs index, hash table and node caches are dropped, the
+    /// cache file stays, and the next access reopens it from disk (inode
+    /// numbers are unchanged). Returns whether it was unloaded.
+    pub(crate) fn unload_if_idle(&self, cutoff: SystemTime) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if !matches!(*st, State::Open(_)) || self.last_used().is_some_and(|t| t >= cutoff) {
+            return false;
+        }
+        // a read in progress keeps its own reference until it is done
+        *st = State::Closed;
+        true
+    }
+
     pub(crate) fn evict_if_idle(&self, cutoff: SystemTime) -> Result<Evict> {
         let mut st = self.state.lock().unwrap();
         if let Some(t) = self.last_used()

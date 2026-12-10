@@ -16,6 +16,10 @@ use oscall::fs::linux::MountFlags;
 use oscall::process::unix::{Limit, Resource};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
+/// Packages unused this long are unloaded from memory (files are kept).
+const UNLOAD_IDLE: Duration = Duration::from_secs(600);
+/// How often idle packages are looked for.
+const UNLOAD_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Build date tag (`YYYYMMDDhhmmss`), or `unknown`; see build.rs.
 const DATE_TAG: &str = env!("APKG_DATE_TAG");
@@ -377,6 +381,23 @@ fn main() {
                 }
             })
             .expect("spawn updater");
+    }
+
+    // memory: unload idle packages, always (their cache files stay)
+    {
+        let db = db.clone();
+        std::thread::Builder::new()
+            .name("unloader".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(UNLOAD_INTERVAL);
+                    let n = db.unload_idle(UNLOAD_IDLE);
+                    if n > 0 {
+                        log!("apkgdb: unloaded {n} idle packages from memory");
+                    }
+                }
+            })
+            .expect("spawn unloader");
     }
 
     if opts.ctrl {
