@@ -367,7 +367,20 @@ impl Server {
         // push ld.so.cache changes into the kernel page cache
         let weak = Arc::downgrade(&s);
         s.db.set_notify(Box::new(move |ino, off, data| {
-            if let Some(s) = weak.upgrade() {
+            let Some(s) = weak.upgrade() else {
+                return;
+            };
+            if IN_WORKER.get() {
+                // Rebuilt while answering a request (unsigned images
+                // changed): the invalidation waits for the page locks of
+                // reads in flight, which may be this very request, or ones
+                // queued behind it when every worker is busy: notifying
+                // from here can deadlock. Invalidate from another thread
+                // instead; the kernel reads the new contents on demand.
+                let _ = std::thread::Builder::new()
+                    .name("fuse-notify".into())
+                    .spawn(move || s.notify_store(ino, off, &[]));
+            } else {
                 s.notify_store(ino, off, data);
             }
         }));
@@ -504,12 +517,14 @@ impl Server {
             }
         }
         self.worker();
+        IN_WORKER.set(false);
         for h in handles {
             let _ = h.join();
         }
     }
 
     fn worker(&self) {
+        IN_WORKER.set(true);
         let mut buf = vec![0u8; BUF_SIZE];
         let (dev, wake) = (handle(&*self.mount.dev), handle(&self.wake));
         loop {
@@ -963,6 +978,11 @@ impl Server {
             Err(e) => Self::err(h, Self::errno(&e)),
         }
     }
+}
+
+thread_local! {
+    /// Set in worker threads (see the notify hook).
+    static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn p_ino(p: &crate::package::Package, local: u32) -> u64 {
