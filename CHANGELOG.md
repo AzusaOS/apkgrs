@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/AzusaOS/apkgrs/compare/v0.0.8...v0.0.9) - 2026-12-10
+
+### Other
+
+- Bump fstool to 0.5.8
+- readlink of a non-symlink is EINVAL, not EIO
+- answer OPENDIR again; VM test waits for the restarted mount
+- fewer round trips per open and per read
+- cache package contents and missing names in the kernel
+- never invalidate ld.so.cache synchronously from a worker
+- package read performance
+- Read file data by inode reference through a shared block cache
+- Read squashfs inodes and listings by reference
+- Package reads in parallel, keep file read handles, index directories
+- lock-free cached reads, downloads and hashing outside the lock
+- the ld.so.cache and status entries are unreleased
+- Unsigned libraries in ld.so.cache; daemon version in the status page
+
 ### Added
 
 - Unsigned images' own `/.ld.so.cache` is merged into `ld.so.cache`, after
