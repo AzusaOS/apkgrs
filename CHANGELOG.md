@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Unsigned packages, as the Go daemon's `-load_unsigned`: squashfs images
+  in `<data>/unsigned` named `<full name>.<os>.<arch>.squashfs` are served
+  without verification and win over the repository for their name and its
+  prefixes (`Config::unsigned` in the library, `Package::is_unsigned`,
+  `Db::list_unsigned`). Unlike Go: the latest version wins when several
+  match, prefixes end at a `.`, images rebuilt in place are picked up, they
+  keep their inodes across a graceful restart, and the database opens
+  without network when only unsigned images are needed.
+
+### Fixed
+
+- A panic while answering a FUSE request (a bug, a package that trips the
+  squashfs reader) is caught: the request gets EIO and the worker goes on,
+  instead of the caller waiting forever and the worker thread dying.
+  Locks recover from poisoning, so one panic no longer fails every later
+  request touching the same package.
+
 ## [0.0.7](https://github.com/AzusaOS/apkgrs/compare/v0.0.6...v0.0.7) - 2026-12-10
 
 ### Other

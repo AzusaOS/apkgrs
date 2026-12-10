@@ -28,6 +28,7 @@ use abi::{FileAttr, InHeader, Out, u32_at, u64_at};
 use crate::db::{self, Db, Node};
 use crate::error::Error;
 use crate::package::FileKind;
+use crate::sync::RwLockExt as _;
 use crate::sys;
 use oscall::event::Interest;
 use oscall::event::unix::poll_entry;
@@ -435,7 +436,7 @@ impl Server {
         // no request is sitting unanswered in this process.
         self.stopping.store(true, Ordering::SeqCst);
         let _ = (&self.wake).write(&1u64.to_ne_bytes());
-        let _gate = self.gate.write().unwrap();
+        let _gate = self.gate.write_or_recover();
         let resume = || {
             let _ = oscall::io::set_inheritable(dev, false);
             let _ = oscall::io::set_nonblocking(dev, true);
@@ -526,14 +527,14 @@ impl Server {
             // A handover is starting: wait on the gate until it is over
             // (exec, or resumed after a failed exec).
             if self.stopping.load(Ordering::SeqCst) {
-                drop(self.gate.read().unwrap());
+                drop(self.gate.read_or_recover());
                 if self.stopping.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 continue;
             }
             // The gate is held from the read until the reply is sent.
-            let _gate = self.gate.read().unwrap();
+            let _gate = self.gate.read_or_recover();
             if self.stopping.load(Ordering::SeqCst) {
                 continue;
             }
@@ -556,7 +557,20 @@ impl Server {
                 continue;
             };
             let body = &req[abi::IN_HEADER_LEN.min(req.len())..];
-            if let Some(reply) = self.dispatch(&h, body) {
+            // A panic while answering (a bug, a package that trips the
+            // squashfs reader) must still answer: the caller would otherwise
+            // wait forever, unkillable. The worker goes on serving.
+            let reply =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(&h, body)))
+                    .unwrap_or_else(|_| {
+                        crate::log!(
+                            "apkgfs: request {} on inode {} panicked, answered EIO",
+                            h.opcode,
+                            h.nodeid
+                        );
+                        Self::err(&h, EIO)
+                    });
+            if let Some(reply) = reply {
                 self.send(&reply);
             }
             if h.opcode == abi::DESTROY {

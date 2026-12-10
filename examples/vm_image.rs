@@ -157,6 +157,9 @@ fn main() -> Res<()> {
     );
     std::fs::create_dir_all(out)?;
     let db = Db::open(apkg::Config::new("main", cache))?;
+    // the cache (VMTEST_DIR) may hold an old index: the daemon in the VM
+    // downloads the current one, so expectations must come from it too
+    db.update()?;
     let mut cpio = Cpio::new();
     for d in [
         "/bin",

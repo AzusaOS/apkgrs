@@ -13,9 +13,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::apdb;
+use crate::collate::collated_version;
 use crate::error::{Error, Result};
 use crate::http::{self, Fetcher, Net};
 use crate::json::Value;
@@ -24,6 +25,7 @@ use crate::ldcache;
 use crate::osarch::ArchOs;
 use crate::package::Package;
 use crate::store::{PinUpdate, Store};
+use crate::sync::{LockExt as _, RwLockExt as _};
 use crate::timefmt;
 
 /// Default repository URL prefix.
@@ -58,6 +60,17 @@ pub struct Config {
     /// needs the network fails with [`Error::Unreachable`] (kind
     /// `NotConnected`). See [`Db::set_offline`].
     pub offline: bool,
+    /// Directory of unsigned local squashfs images to serve (**dangerous**:
+    /// nothing in them is verified), as the Go daemon's `-load_unsigned`
+    /// did with `<data>/unsigned`. An image named
+    /// `<full name>.<os>.<arch>.squashfs` is served as that package, and
+    /// wins over the repository: looking up its full name or any prefix of
+    /// it ending at a `.` resolves to it (the latest version if several
+    /// match). Images added, replaced or removed are noticed within a
+    /// second. With no local index and the repository unreachable, the
+    /// database still opens (empty), so unsigned packages work offline:
+    /// what bootstrapping a build sandbox needs.
+    pub unsigned: Option<PathBuf>,
     fetcher: FetcherSlot,
 }
 
@@ -92,6 +105,7 @@ impl Config {
             archos: ArchOs::host(),
             channel: DEFAULT_CHANNEL.to_string(),
             offline: false,
+            unsigned: None,
             fetcher: FetcherSlot::default(),
         }
     }
@@ -143,7 +157,27 @@ struct Shared {
     notify: RwLock<Option<NotifyFn>>,
     channel: RwLock<String>,
     net: Arc<Net>,
+    /// Unsigned local images, when `Config::unsigned` is set.
+    unsigned: Mutex<UnsignedState>,
 }
+
+/// Unsigned images per platform: full name → (file key, package).
+type UnsignedMap = HashMap<ArchOs, BTreeMap<String, ([u8; 32], Arc<Package>)>>;
+
+/// The unsigned images found in `Config::unsigned`.
+#[derive(Default)]
+struct UnsignedState {
+    /// When the directory was last scanned.
+    scanned: Option<Instant>,
+    /// full name → (file key, package), per platform
+    by_archos: UnsignedMap,
+    /// Files that could not be read as squashfs, by key: not retried (nor
+    /// logged again) until they change.
+    bad: std::collections::HashSet<[u8; 32]>,
+}
+
+/// How often the unsigned directory is rescanned, at most.
+const UNSIGNED_RESCAN: Duration = Duration::from_secs(1);
 
 /// The database of one platform.
 pub struct SubDb {
@@ -183,6 +217,7 @@ impl Db {
                 sub_create: Mutex::new(()),
                 notify: RwLock::new(None),
                 net,
+                unsigned: Mutex::new(UnsignedState::default()),
             }),
         };
         let primary = db.shared.cfg.archos;
@@ -207,19 +242,19 @@ impl Db {
 
     /// Active release channel.
     pub fn channel(&self) -> String {
-        self.shared.channel.read().unwrap().clone()
+        self.shared.channel.read_or_recover().clone()
     }
 
     /// Switch the release channel used to resolve partial names. Applies
     /// to every platform's database.
     pub fn set_channel(&self, channel: &str) {
-        *self.shared.channel.write().unwrap() = channel.to_string();
+        *self.shared.channel.write_or_recover() = channel.to_string();
     }
 
     /// Set the virtual-file change callback.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn set_notify(&self, f: NotifyFn) {
-        *self.shared.notify.write().unwrap() = Some(f);
+        *self.shared.notify.write_or_recover() = Some(f);
     }
 
     fn store_path(&self, ao: ArchOs) -> PathBuf {
@@ -230,11 +265,11 @@ impl Db {
 
     /// Database for platform `ao`, created (and downloaded) on first use.
     pub fn sub(&self, ao: ArchOs) -> Result<Arc<SubDb>> {
-        if let Some(s) = self.shared.subs.read().unwrap().get(&ao) {
+        if let Some(s) = self.shared.subs.read_or_recover().get(&ao) {
             return Ok(s.clone());
         }
-        let _g = self.shared.sub_create.lock().unwrap();
-        if let Some(s) = self.shared.subs.read().unwrap().get(&ao) {
+        let _g = self.shared.sub_create.lock_or_recover();
+        if let Some(s) = self.shared.subs.read_or_recover().get(&ao) {
             return Ok(s.clone());
         }
         let sub = Arc::new(SubDb {
@@ -244,12 +279,23 @@ impl Db {
             update_lock: Mutex::new(()),
         });
         if sub.version().is_empty() {
-            // nothing local yet: this must succeed
-            self.update_sub(&sub)?;
+            // nothing local yet: this must succeed, unless unsigned images
+            // are configured, which work without any database
+            match self.update_sub(&sub) {
+                Err(e) if e.is_unreachable() && self.shared.cfg.unsigned.is_some() => {
+                    crate::log!(
+                        "apkgdb: {} database unavailable ({e}), serving unsigned packages only",
+                        ao
+                    );
+                }
+                r => {
+                    r?;
+                }
+            }
         } else {
             self.build_ldso(&sub);
         }
-        self.shared.subs.write().unwrap().insert(ao, sub.clone());
+        self.shared.subs.write_or_recover().insert(ao, sub.clone());
         Ok(sub)
     }
 
@@ -261,7 +307,7 @@ impl Db {
 
     /// Platforms with an opened database.
     pub fn subs(&self) -> Vec<ArchOs> {
-        let mut v: Vec<ArchOs> = self.shared.subs.read().unwrap().keys().copied().collect();
+        let mut v: Vec<ArchOs> = self.shared.subs.read_or_recover().keys().copied().collect();
         v.sort();
         v
     }
@@ -294,7 +340,13 @@ impl Db {
     /// Check every opened database for updates. Returns true if anything
     /// changed.
     pub fn update(&self) -> Result<bool> {
-        let subs: Vec<Arc<SubDb>> = self.shared.subs.read().unwrap().values().cloned().collect();
+        let subs: Vec<Arc<SubDb>> = self
+            .shared
+            .subs
+            .read_or_recover()
+            .values()
+            .cloned()
+            .collect();
         let mut changed = false;
         let mut err = None;
         for s in subs {
@@ -318,7 +370,7 @@ impl Db {
     }
 
     fn update_sub(&self, sub: &SubDb) -> Result<bool> {
-        let _g = sub.update_lock.lock().unwrap();
+        let _g = sub.update_lock.lock_or_recover();
         let ao = sub.archos;
         let current = sub.version();
 
@@ -326,7 +378,7 @@ impl Db {
         let token = String::from_utf8_lossy(&token).trim().to_string();
         if token == "NEW" {
             // repository exists but has no database yet
-            sub.store.read().unwrap().mark_checked();
+            sub.store.read_or_recover().mark_checked();
             return Ok(false);
         }
         let t = jwt::verify_db_token(&token)?;
@@ -338,7 +390,7 @@ impl Db {
             .ok_or_else(|| Error::Integrity("invalid version in signed jwt".into()))?
             .to_string();
         if version == current {
-            sub.store.read().unwrap().mark_checked();
+            sub.store.read_or_recover().mark_checked();
             return Ok(false);
         }
 
@@ -406,8 +458,7 @@ impl Db {
         };
         let added = sub
             .store
-            .write()
-            .unwrap()
+            .write_or_recover()
             .merge_and_save(&stamp, parsed.packages, pins)?;
         crate::log!(
             "apkgdb: {}/{} now at version {stamp} ({added} new packages)",
@@ -420,7 +471,7 @@ impl Db {
 
     fn build_ldso(&self, sub: &SubDb) {
         let data = {
-            let store = sub.store.read().unwrap();
+            let store = sub.store.read_or_recover();
             // one entry per (soname, flags); entries are visited in target
             // path order and the last one wins
             let mut uniq: BTreeMap<(String, i32), ldcache::Entry> = BTreeMap::new();
@@ -435,9 +486,9 @@ impl Db {
             );
             ldcache::build(&entries)
         };
-        *sub.ldso.write().unwrap() = Arc::new(data.clone());
+        *sub.ldso.write_or_recover() = Arc::new(data.clone());
         if sub.archos == self.shared.cfg.archos
-            && let Some(n) = self.shared.notify.read().unwrap().as_ref()
+            && let Some(n) = self.shared.notify.read_or_recover().as_ref()
         {
             n(LDSO_INO, 0, &data);
         }
@@ -445,7 +496,7 @@ impl Db {
 
     /// The merged `ld.so.cache` of the primary database.
     pub fn ldso_cache(&self) -> Arc<Vec<u8>> {
-        self.primary().ldso.read().unwrap().clone()
+        self.primary().ldso.read_or_recover().clone()
     }
 
     /// All package names of the primary database, in natural order.
@@ -469,17 +520,142 @@ impl Db {
             Some((bare, ao)) => (self.sub(ao)?, Some(bare)),
             None => (self.primary(), None),
         };
+        if self.shared.cfg.unsigned.is_some() {
+            let ao = sub.archos;
+            if let Some(l) = self.lookup_unsigned(ao, name)? {
+                return Ok(l);
+            }
+            if let Some(bare) = bare
+                && let Some(l) = self.lookup_unsigned(ao, bare)?
+            {
+                return Ok(l);
+            }
+        }
         match self.lookup_in(&sub, name) {
             Err(e) if e.is_not_found() && bare.is_some() => self.lookup_in(&sub, bare.unwrap()),
             r => r,
         }
     }
 
+    /// Resolve `name` among the unsigned images of platform `ao`: its exact
+    /// full name is the package root, a prefix ending at a `.` links to
+    /// the latest matching version.
+    fn lookup_unsigned(&self, ao: ArchOs, name: &str) -> Result<Option<Lookup>> {
+        self.scan_unsigned();
+        let st = self.shared.unsigned.lock_or_recover();
+        let Some(pkgs) = st.by_archos.get(&ao) else {
+            return Ok(None);
+        };
+        if let Some((_, p)) = pkgs.get(name) {
+            let p = p.clone();
+            drop(st);
+            return Ok(Some(Lookup::PackageRoot(self.register(p, None))));
+        }
+        let best = pkgs
+            .iter()
+            .filter(|(full, _)| full.strip_prefix(name).is_some_and(|r| r.starts_with('.')))
+            .max_by(|a, b| collated_version(a.0).cmp(&collated_version(b.0)))
+            .map(|(_, (_, p))| p.clone());
+        drop(st);
+        Ok(best.map(|p| Lookup::PackageLink(self.register(p, None))))
+    }
+
+    /// Names of the unsigned images being served (see [`Config::unsigned`]),
+    /// for the primary platform.
+    pub fn list_unsigned(&self) -> Vec<String> {
+        self.scan_unsigned();
+        let st = self.shared.unsigned.lock_or_recover();
+        let mut v: Vec<String> = st
+            .by_archos
+            .get(&self.shared.cfg.archos)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        crate::collate::natural_sort(&mut v);
+        v
+    }
+
+    /// Rescan the unsigned directory (at most once per [`UNSIGNED_RESCAN`]).
+    fn scan_unsigned(&self) {
+        let Some(dir) = &self.shared.cfg.unsigned else {
+            return;
+        };
+        let mut st = self.shared.unsigned.lock_or_recover();
+        if st.scanned.is_some_and(|t| t.elapsed() < UNSIGNED_RESCAN) {
+            return;
+        }
+        st.scanned = Some(Instant::now());
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            st.by_archos.clear();
+            return;
+        };
+        let mut found = UnsignedMap::new();
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            let Some(full) = fname.strip_suffix(".squashfs") else {
+                continue;
+            };
+            let Some((_, ao)) = ArchOs::split_suffix(full) else {
+                continue;
+            };
+            let path = e.path();
+            let Ok(m) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !m.is_file() {
+                continue;
+            }
+            // this version of the file: a rebuilt image is a new package
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            let key = crate::sig::sha256(
+                format!("unsigned\0{}\0{}\0{mtime}", path.display(), m.len()).as_bytes(),
+            );
+            if let Some((k, p)) = st.by_archos.get(&ao).and_then(|m| m.get(full))
+                && *k == key
+            {
+                found
+                    .entry(ao)
+                    .or_default()
+                    .insert(full.to_string(), (key, p.clone()));
+                continue;
+            }
+            if st.bad.contains(&key) {
+                continue;
+            }
+            let inodes = match squashfs_inodes(&path) {
+                Ok(n) => n,
+                Err(e) => {
+                    crate::log!("apkgdb: skipping unsigned {fname}: {e}");
+                    st.bad.insert(key);
+                    continue;
+                }
+            };
+            crate::log!("apkgdb: add UNSIGNED package {full} ({ao})");
+            let pkg = Arc::new(Package::new_unsigned(
+                full.to_string(),
+                key,
+                path,
+                m.len(),
+                inodes,
+                ao,
+                self.shared.net.clone(),
+            ));
+            found
+                .entry(ao)
+                .or_default()
+                .insert(full.to_string(), (key, pkg));
+        }
+        st.by_archos = found;
+    }
+
     fn lookup_in(&self, sub: &SubDb, name: &str) -> Result<Lookup> {
         if !name.contains('.') {
             return Err(Error::NotFound);
         }
-        let store = sub.store.read().unwrap();
+        let store = sub.store.read_or_recover();
         if let Some(p) = store.get(name) {
             return Ok(Lookup::PackageRoot(
                 self.instantiate(&store, p, sub.archos, None)?,
@@ -521,12 +697,13 @@ impl Db {
         archos: ArchOs,
         at: Option<u64>,
     ) -> Result<Arc<Package>> {
-        let mut pkgs = self.shared.packages.lock().unwrap();
+        let pkgs = self.shared.packages.lock_or_recover();
         if let Some(pkg) = pkgs.get(&p.hash) {
             return Ok(pkg.clone());
         }
         let c = &self.shared.cfg;
         let meta = store.read_meta(p)?;
+        drop(pkgs);
         let pkg = Arc::new(Package::new(
             p.name.clone(),
             p.hash,
@@ -541,33 +718,34 @@ impl Db {
             meta,
             archos,
         ));
+        Ok(self.register(pkg, at))
+    }
+
+    /// Give `pkg` its inodes (at `at`, or the next free ones) and make it
+    /// the instance for its hash; returns the instance already registered
+    /// for that hash, if any.
+    fn register(&self, pkg: Arc<Package>, at: Option<u64>) -> Arc<Package> {
+        let mut pkgs = self.shared.packages.lock_or_recover();
+        if let Some(p) = pkgs.get(pkg.hash()) {
+            return p.clone();
+        }
         // allocate inodes: one for the symlink, then the image's inodes
         let start = {
-            let mut next = self.shared.next_ino.lock().unwrap();
+            let mut next = self.shared.next_ino.lock_or_recover();
             let s = at.unwrap_or(*next);
-            *next = (*next).max(s + u64::from(p.inodes) + 1);
+            *next = (*next).max(s + u64::from(pkg.inode_count()) + 1);
             s
         };
         pkg.set_start_ino(start);
         self.shared
             .by_ino
-            .write()
-            .unwrap()
+            .write_or_recover()
             .insert(start, pkg.clone());
-        pkgs.insert(p.hash, pkg.clone());
+        pkgs.insert(*pkg.hash(), pkg.clone());
         crate::log!("apkgdb: spawned package {} (inode {start})", pkg.name());
-        Ok(pkg)
+        pkg
     }
 
-    /// Delete cached package files not used for `max_age`.
-    ///
-    /// A package counts as used when this process accessed it (packages it
-    /// has open are kept unless idle that long, and are closed when
-    /// evicted; the next access reopens and downloads again) or, for files
-    /// this process never opened, when the file was last written (opening a
-    /// package rewrites its header, so the modification time is the last
-    /// time any process opened it). Empty directories left behind are
-    /// removed. Only `.apkg` files below `<path>/<db name>/` are touched.
     /// One step of background downloading: fill in the missing blocks of
     /// the packages loaded in memory (used recently; see
     /// [`Db::unload_idle`]), most recently used first, downloading at most
@@ -583,8 +761,7 @@ impl Db {
         let mut loaded: Vec<Arc<Package>> = self
             .shared
             .packages
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .values()
             .filter(|p| p.is_open())
             .cloned()
@@ -615,8 +792,7 @@ impl Db {
         let instances: Vec<Arc<Package>> = self
             .shared
             .packages
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .values()
             .cloned()
             .collect();
@@ -626,6 +802,15 @@ impl Db {
             .count()
     }
 
+    /// Delete cached package files not used for `max_age`.
+    ///
+    /// A package counts as used when this process accessed it (packages it
+    /// has open are kept unless idle that long, and are closed when
+    /// evicted; the next access reopens and downloads again) or, for files
+    /// this process never opened, when the file was last written (opening a
+    /// package rewrites its header, so the modification time is the last
+    /// time any process opened it). Empty directories left behind are
+    /// removed. Only `.apkg` files below `<path>/<db name>/` are touched.
     pub fn clean_cache(&self, max_age: std::time::Duration) -> Result<crate::cache::CacheCleanup> {
         use crate::cache;
         let cutoff = std::time::SystemTime::now()
@@ -637,8 +822,7 @@ impl Db {
         let instances: Vec<Arc<Package>> = self
             .shared
             .packages
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .values()
             .cloned()
             .collect();
@@ -661,7 +845,7 @@ impl Db {
         cache::package_files(&root, &mut files)?;
         {
             // packages instantiated meanwhile must not lose their file
-            let pkgs = self.shared.packages.lock().unwrap();
+            let pkgs = self.shared.packages.lock_or_recover();
             let known: std::collections::HashSet<&Path> =
                 pkgs.values().map(|p| p.local_path()).collect();
             for f in files.iter().filter(|f| !known.contains(f.as_path())) {
@@ -687,12 +871,11 @@ impl Db {
     /// live mount and keep every inode number the kernel already knows.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn inode_state(&self) -> InodeState {
-        let next = *self.shared.next_ino.lock().unwrap();
+        let next = *self.shared.next_ino.lock_or_recover();
         let packages = self
             .shared
             .by_ino
-            .read()
-            .unwrap()
+            .read_or_recover()
             .iter()
             .map(|(&start, p)| (start, p.archos(), *p.hash()))
             .collect();
@@ -705,7 +888,7 @@ impl Db {
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn restore_inodes(&self, state: &InodeState) -> Result<()> {
         {
-            let mut next = self.shared.next_ino.lock().unwrap();
+            let mut next = self.shared.next_ino.lock_or_recover();
             *next = (*next).max(state.next);
         }
         for &(start, ao, hash) in &state.packages {
@@ -716,12 +899,31 @@ impl Db {
                     continue;
                 }
             };
-            let store = sub.store.read().unwrap();
+            let store = sub.store.read_or_recover();
             match store.get_by_hash(&hash) {
                 Some(p) => {
                     self.instantiate(&store, p, ao, Some(start))?;
                 }
-                None => crate::log!("apkgdb: restore: package at inode {start} no longer exists"),
+                None => {
+                    // an unsigned image, if it is still the same file
+                    self.scan_unsigned();
+                    let p = self
+                        .shared
+                        .unsigned
+                        .lock_or_recover()
+                        .by_archos
+                        .get(&ao)
+                        .and_then(|m| m.values().find(|(k, _)| *k == hash))
+                        .map(|(_, p)| p.clone());
+                    match p {
+                        Some(p) => {
+                            self.register(p, Some(start));
+                        }
+                        None => crate::log!(
+                            "apkgdb: restore: package at inode {start} no longer exists"
+                        ),
+                    }
+                }
             }
         }
         Ok(())
@@ -732,7 +934,7 @@ impl Db {
     /// references cannot alias new packages.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn reserve_inodes(&self, base: u64) {
-        let mut next = self.shared.next_ino.lock().unwrap();
+        let mut next = self.shared.next_ino.lock_or_recover();
         *next = (*next).max(base);
     }
 
@@ -754,7 +956,7 @@ impl Db {
             LDSO_INO => return Ok(Node::LdsoCache),
             _ => {}
         }
-        let map = self.shared.by_ino.read().unwrap();
+        let map = self.shared.by_ino.read_or_recover();
         let (&start, pkg) = map.range(..=ino).next_back().ok_or(Error::NotFound)?;
         let local = ino - start;
         if local == 0 {
@@ -769,7 +971,7 @@ impl Db {
     /// Total number of inodes handed out so far (for statfs).
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn inodes_allocated(&self) -> u64 {
-        *self.shared.next_ino.lock().unwrap()
+        *self.shared.next_ino.lock_or_recover()
     }
 }
 
@@ -837,12 +1039,12 @@ impl SubDb {
 
     /// Version stamp, empty if never downloaded.
     pub fn version(&self) -> String {
-        self.store.read().unwrap().version.clone()
+        self.store.read_or_recover().version.clone()
     }
 
     /// Number of packages.
     pub fn len(&self) -> usize {
-        self.store.read().unwrap().len()
+        self.store.read_or_recover().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -852,21 +1054,20 @@ impl SubDb {
     /// When this database was last checked against the repository (see
     /// [`Db::last_checked`]).
     pub fn last_checked(&self) -> Option<SystemTime> {
-        self.store.read().unwrap().last_checked()
+        self.store.read_or_recover().last_checked()
     }
 
     /// Every package record of this database (metadata included).
     #[doc(hidden)]
     pub fn records(&self) -> Result<Vec<crate::apdb::PackageRecord>> {
-        self.store.read().unwrap().records()
+        self.store.read_or_recover().records()
     }
 
     /// Every pin of this database, all channels.
     #[doc(hidden)]
     pub fn all_pins(&self) -> Vec<crate::apdb::Pin> {
         self.store
-            .read()
-            .unwrap()
+            .read_or_recover()
             .pins()
             .map(|(c, p, v)| crate::apdb::Pin {
                 channel: c.into(),
@@ -879,8 +1080,7 @@ impl SubDb {
     /// Pins of `channel` as (prefix, version).
     pub fn pins(&self, channel: &str) -> Vec<(String, String)> {
         self.store
-            .read()
-            .unwrap()
+            .read_or_recover()
             .pins()
             .filter(|(c, _, _)| *c == channel)
             .map(|(_, p, v)| (p.to_string(), v.to_string()))
@@ -891,14 +1091,20 @@ impl SubDb {
     pub fn list(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .store
-            .read()
-            .unwrap()
+            .read_or_recover()
             .names()
             .map(String::from)
             .collect();
         crate::collate::natural_sort(&mut v);
         v
     }
+}
+
+/// Inode count of the squashfs image at `path` (from its superblock).
+fn squashfs_inodes(path: &Path) -> Result<u32> {
+    let mut dev = fstool::block::FileBackend::open_read_only(path).map_err(Error::fs)?;
+    let sq = fstool::fs::squashfs::Squashfs::open(&mut dev).map_err(Error::fs)?;
+    Ok(sq.superblock().inode_count)
 }
 
 #[cfg(test)]

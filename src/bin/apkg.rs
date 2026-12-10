@@ -48,6 +48,8 @@ struct Opts {
     self_update: bool,
     /// Evict cached packages unused this long (zero: never).
     cache_age: Duration,
+    /// Serve unsigned squashfs images from `<data>/unsigned`.
+    load_unsigned: bool,
 }
 
 fn usage() -> ! {
@@ -66,6 +68,7 @@ fn usage() -> ! {
                              \"latest\" ignores pins)\n  \
            -no_ctrl          do not open the control socket\n  \
            -no_self_update   do not install newer apkg builds from azusa.apkg.core\n  \
+           -load_unsigned    serve unsigned squashfs images from <data>/unsigned (DANGEROUS)\n  \
            -cache_days <n>   hourly (and on SIGHUP), delete cached packages unused for\n  \
                              n days, fractions allowed; 0 keeps everything (default: 30)\n  \
            -version          print version and exit",
@@ -85,6 +88,7 @@ fn parse_args() -> Opts {
         channel: apkg::DEFAULT_CHANNEL.into(),
         self_update: true,
         cache_age: DEFAULT_CACHE_AGE,
+        load_unsigned: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -115,9 +119,7 @@ fn parse_args() -> Opts {
                     .and_then(|d| Duration::try_from_secs_f64(d * 86400.0).ok())
                     .unwrap_or_else(|| usage())
             }
-            "load_unsigned" => {
-                log!("apkg: -load_unsigned is not supported by this version, ignored")
-            }
+            "load_unsigned" => o.load_unsigned = true,
             "version" | "v" => {
                 println!("apkg {} ({DATE_TAG})", apkg::VERSION);
                 std::process::exit(0)
@@ -322,6 +324,15 @@ fn main() {
         };
     }
     cfg.channel = opts.channel.clone();
+    if opts.load_unsigned {
+        let dir = data.join("unsigned");
+        let _ = std::fs::create_dir_all(&dir);
+        log!(
+            "WARNING! -load_unsigned has been ENABLED. This means that unsigned packages found in {} will be loaded if requested",
+            dir.display()
+        );
+        cfg.unsigned = Some(dir);
+    }
     let db = match Db::open(cfg) {
         Ok(db) => db,
         Err(e) => {
@@ -778,6 +789,13 @@ fn db_status(db: &Db, query: &str) -> (&'static str, String) {
     };
     if query_param(query, "action") == Some("list") {
         let mut out = String::new();
+        // unsigned images first, as the Go daemon listed them
+        if sub.archos() == db.archos() {
+            for n in db.list_unsigned() {
+                out.push_str(&n);
+                out.push('\n');
+            }
+        }
         for n in sub.list() {
             out.push_str(&n);
             out.push('\n');

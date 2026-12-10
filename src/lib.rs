@@ -56,6 +56,8 @@
 //! marked `#[doc(hidden)]` (the `__private` module, the `log!` macro) serve
 //! the binaries of this package and may change in any release.
 
+use crate::sync::RwLockExt as _;
+
 mod apdb;
 mod base64;
 mod cache;
@@ -72,6 +74,7 @@ mod pkgfile;
 mod remote;
 mod sig;
 mod store;
+mod sync;
 mod timefmt;
 
 #[cfg(feature = "fuse")]
@@ -99,12 +102,13 @@ pub use package::{Attr, DirEntry, FileKind, Package};
 #[doc(hidden)]
 pub mod __private {
     pub use crate::apdb::{Database, PackageRecord, Pin};
+    use crate::sync::RwLockExt as _;
 
     pub fn log_line(args: std::fmt::Arguments<'_>) {
         if crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if let Some(handler) = crate::LOGGER.read().unwrap().as_ref() {
+        if let Some(handler) = crate::LOGGER.read_or_recover().as_ref() {
             handler(&args.to_string());
             return;
         }
@@ -166,7 +170,7 @@ pub fn set_quiet(q: bool) {
 /// [`set_quiet`] still silences everything. The handler may be called from
 /// any thread, and must not log through this crate itself.
 pub fn set_logger(handler: Option<LogHandler>) {
-    *LOGGER.write().unwrap() = handler;
+    *LOGGER.write_or_recover() = handler;
 }
 
 /// Log a line to stderr, Go `log.Printf` style. Internal.

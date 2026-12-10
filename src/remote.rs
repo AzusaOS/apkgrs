@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::http::Net;
 use crate::pkgfile::{HEADER_LEN, Header};
 use crate::sig;
+use crate::sync::LockExt as _;
 
 /// Largest single range request, in bytes.
 const MAX_RUN_BYTES: u64 = 16 << 20;
@@ -105,7 +106,7 @@ pub(crate) mod pio {
             PFile(Mutex::new(f))
         }
         pub(crate) fn read_at(&self, buf: &mut [u8], off: u64) -> Result<usize> {
-            let mut f = self.0.lock().unwrap();
+            let mut f = self.0.lock_or_recover();
             f.seek(SeekFrom::Start(off))?;
             let mut done = 0;
             while done < buf.len() {
@@ -117,7 +118,7 @@ pub(crate) mod pio {
             Ok(done)
         }
         pub(crate) fn write_at(&self, buf: &[u8], off: u64) -> Result<()> {
-            let mut f = self.0.lock().unwrap();
+            let mut f = self.0.lock_or_recover();
             f.seek(SeekFrom::Start(off))?;
             f.write_all(buf)
         }
@@ -262,7 +263,7 @@ impl RemoteFile {
 
     /// Make blocks `first..=last` present and verified.
     fn ensure(&self, first: usize, last: usize) -> Result<()> {
-        let mut st = self.blocks.lock().unwrap();
+        let mut st = self.blocks.lock_or_recover();
         if st.verified[first..=last].iter().all(|&v| v) {
             return Ok(());
         }
@@ -374,7 +375,7 @@ impl RemoteFile {
     /// download the next run of missing blocks (at most `max_download`
     /// bytes). Read-ahead state is left alone: this is not a reader.
     pub(crate) fn fill(&self, max_download: u64, max_verify: u64) -> Result<Fill> {
-        let mut st = self.blocks.lock().unwrap();
+        let mut st = self.blocks.lock_or_recover();
         let n = self.hashes.len();
         let bs = u64::from(self.header.block_size);
         let mut buf = Vec::new();

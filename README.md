@@ -50,6 +50,7 @@ Options:
 | `-channel <name>` | `stable` | release channel for version pins (`latest` ignores pins) |
 | `-no_ctrl` | | don't open the control socket |
 | `-no_self_update` | | don't install newer daemon builds from `azusa.apkg.core` |
+| `-load_unsigned` | | serve unsigned squashfs images from `<data>/unsigned` (dangerous: not verified) |
 | `-cache_days <n>` | `30` | hourly, delete cached packages unused for `n` days (`0` keeps everything) |
 
 Non-root mounts need `fusermount3` (or `fusermount`). As root, if
@@ -77,6 +78,19 @@ lists packages, and `?sub=linux.arm64` selects another platform. A UDP
 * A `.os.arch` suffix (`….linux.arm64`) reaches another platform's database.
   That database is downloaded on first use.
 * `/pkg/main/ld.so.cache` is the merged loader cache of every library package.
+
+### Unsigned packages
+
+With `-load_unsigned`, squashfs images in `<data>/unsigned`
+(`/var/lib/apkg/unsigned` as root) are served as packages, without any
+signature: for bootstrapping builds, like a Python package whose build needs
+Python. An image named `<full name>.<os>.<arch>.squashfs`, e.g.
+`dev-lang.python.core.3.13.0.linux.amd64.squashfs`, wins over the repository
+for its name and every prefix of it (`dev-lang.python.core` then links to
+it). Images added, rebuilt or removed are picked up within a second. If
+there is no local database and the repository can't be reached, the daemon
+still starts and serves the unsigned images. The library takes the
+directory as `Config::unsigned`.
 
 ### Release channels
 
@@ -252,7 +266,9 @@ there) and `VMTEST_TIMEOUT` can be set. CI runs it after the fullrust build.
   kept), and recently used ones are filled in while idle, as smartremote did
   for the Go daemon. A block served corrupt is not downloaded again for 10
   minutes.
-* Not ported yet: `-load_unsigned` (loading unsigned local squashfs images).
+* `-load_unsigned` picks the latest version among unsigned images when a
+  name matches several (the Go daemon picked one at random), only matches
+  prefixes ending at a `.`, and works without any database or network.
 
 ## License
 

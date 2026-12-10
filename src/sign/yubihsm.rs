@@ -13,6 +13,7 @@ use purecrypto::rng::{OsRng, RngCore};
 
 use crate::error::{Error, Result};
 use crate::http;
+use crate::sync::LockExt as _;
 
 const CMD_CREATE_SESSION: u8 = 0x03;
 const CMD_AUTHENTICATE_SESSION: u8 = 0x04;
@@ -156,7 +157,7 @@ impl YubiHsm {
             static_keys,
             session: Mutex::new(None),
         };
-        *h.session.lock().unwrap() = Some(h.open_session()?);
+        *h.session.lock_or_recover() = Some(h.open_session()?);
         Ok(h)
     }
 
@@ -316,7 +317,7 @@ impl YubiHsm {
     /// Send an encrypted command; a stale session (timeouts happen after
     /// 30 s of inactivity) is replaced once.
     fn call(&self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>> {
-        let mut guard = self.session.lock().unwrap();
+        let mut guard = self.session.lock_or_recover();
         if let Some(s) = guard.as_mut() {
             match self.encrypted(s, cmd, payload) {
                 Ok(r) => return Ok(r),

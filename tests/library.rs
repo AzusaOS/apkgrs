@@ -114,3 +114,84 @@ fn log_lines_go_to_the_handler() {
     );
     assert!(lines.iter().all(|l| !l.ends_with('\n')));
 }
+
+/// Write a squashfs image at `path` holding `/bin/hello` = `content`.
+fn squashfs_image(path: &std::path::Path, content: &[u8]) {
+    use fstool::fs::FileSource;
+    use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
+    let _ = std::fs::remove_file(path);
+    let mut dev = fstool::block::FileBackend::create(path, 1 << 20).unwrap();
+    let mut sq = Squashfs::format(&mut dev, &FormatOpts::default()).unwrap();
+    let dir = EntryMeta {
+        mode: 0o755,
+        ..EntryMeta::default()
+    };
+    sq.create_dir(&mut dev, "/bin", dir, Vec::new()).unwrap();
+    let src = FileSource::Reader {
+        reader: Box::new(std::io::Cursor::new(content.to_vec())),
+        len: content.len() as u64,
+    };
+    sq.create_file(&mut dev, "/bin/hello", src, dir, Vec::new())
+        .unwrap();
+    sq.flush(&mut dev).unwrap();
+}
+
+#[test]
+fn unsigned_images_are_served_offline_and_win() {
+    let dir = tmp("unsigned");
+    let udir = dir.join("unsigned");
+    std::fs::create_dir_all(&udir).unwrap();
+    let img = |v: &str| udir.join(format!("test.hello.core.{v}.linux.amd64.squashfs"));
+    squashfs_image(&img("1.0"), b"one");
+    squashfs_image(&img("1.10"), b"ten");
+    std::fs::write(udir.join("not-a-package.txt"), b"x").unwrap();
+    let mut cfg = Config::new("main", &dir);
+    cfg.archos = apkg::ArchOs::parse("linux.amd64").unwrap();
+    cfg.offline = true;
+    cfg.unsigned = Some(udir.clone());
+    // no index, no network: opens anyway, for the unsigned packages
+    let db = Db::open(cfg).unwrap();
+    assert_eq!(
+        db.list_unsigned(),
+        [
+            "test.hello.core.1.0.linux.amd64",
+            "test.hello.core.1.10.linux.amd64"
+        ]
+    );
+    // a prefix links to the latest version (1.10 > 1.0, numerically)
+    let p = db.find("test.hello.core").unwrap();
+    assert_eq!(p.name(), "test.hello.core.1.10.linux.amd64");
+    assert!(p.is_unsigned());
+    assert_eq!(p.read_file("/bin/hello").unwrap(), b"ten");
+    assert_eq!(
+        p.meta().unwrap().get("unsigned").map(|v| v.to_json()),
+        Some("true".into())
+    );
+    // the exact name is the package itself; prefixes only end at a '.'
+    assert!(matches!(
+        db.lookup("test.hello.core.1.0.linux.amd64").unwrap(),
+        apkg::Lookup::PackageRoot(p) if p.read_file("/bin/hello").unwrap() == b"one"
+    ));
+    assert!(matches!(
+        db.lookup("test.hello").unwrap(),
+        apkg::Lookup::PackageLink(_)
+    ));
+    assert!(db.lookup("test.hel").unwrap_err().is_not_found());
+    // never deleted by cache cleanup, never filled
+    db.clean_cache(std::time::Duration::ZERO).unwrap();
+    assert!(img("1.10").exists() && img("1.0").exists());
+    assert_eq!(db.fill_step(1 << 20).unwrap(), None);
+    // rebuilt in place: the new image is served (after the next rescan)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    squashfs_image(&img("1.10"), b"ten, rebuilt");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let p = db.find("test.hello.core").unwrap();
+    assert_eq!(p.read_file("/bin/hello").unwrap(), b"ten, rebuilt");
+    // removed: the older one is next
+    std::fs::remove_file(img("1.10")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(
+        db.find("test.hello.core").unwrap().name(),
+        "test.hello.core.1.0.linux.amd64"
+    );
+}

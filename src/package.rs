@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::http::Net;
 use crate::json::Value;
 use crate::remote::RemoteFile;
+use crate::sync::LockExt as _;
 
 /// How long a failed download is remembered before retrying.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
@@ -108,16 +109,54 @@ pub struct DirEntry {
     pub kind: FileKind,
 }
 
-/// `fstool` block device over the verified remote file.
+/// Where a package's squashfs image is read from.
+#[derive(Clone)]
+enum Image {
+    /// The repository's package, fetched on demand and verified block by
+    /// block against its signed hash table.
+    Remote(Arc<RemoteFile>),
+    /// An unsigned local squashfs image (see `Config::unsigned`): read as
+    /// it is, nothing is verified.
+    Local(Arc<LocalImage>),
+}
+
+struct LocalImage {
+    file: crate::remote::pio::PFile,
+    len: u64,
+}
+
+impl Image {
+    fn data_len(&self) -> u64 {
+        match self {
+            Image::Remote(r) => r.data_len(),
+            Image::Local(l) => l.len,
+        }
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            Image::Remote(r) => r.read_at(offset, buf),
+            Image::Local(l) => {
+                if offset >= l.len {
+                    return Ok(0);
+                }
+                let len = (buf.len() as u64).min(l.len - offset) as usize;
+                Ok(l.file.read_at(&mut buf[..len], offset)?)
+            }
+        }
+    }
+}
+
+/// `fstool` block device over a package image.
 struct PkgDevice {
-    remote: Arc<RemoteFile>,
+    image: Image,
     pos: u64,
 }
 
 impl Read for PkgDevice {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self
-            .remote
+            .image
             .read_at(self.pos, buf)
             .map_err(io::Error::other)?;
         self.pos += n as u64;
@@ -139,7 +178,7 @@ impl Write for PkgDevice {
 
 impl Seek for PkgDevice {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let len = self.remote.data_len() as i128;
+        let len = self.image.data_len() as i128;
         let p = match pos {
             SeekFrom::Start(n) => n as i128,
             SeekFrom::Current(d) => self.pos as i128 + d as i128,
@@ -158,21 +197,21 @@ impl BlockDevice for PkgDevice {
         512
     }
     fn total_size(&self) -> u64 {
-        self.remote.data_len()
+        self.image.data_len()
     }
     fn sync(&mut self) -> fstool::Result<()> {
         Ok(())
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> fstool::Result<()> {
         let n = self
-            .remote
+            .image
             .read_at(offset, buf)
             .map_err(|e| fstool::Error::Io(io::Error::other(e)))?;
         if n != buf.len() {
             return Err(fstool::Error::OutOfBounds {
                 offset,
                 len: buf.len() as u64,
-                size: self.remote.data_len(),
+                size: self.image.data_len(),
             });
         }
         Ok(())
@@ -188,7 +227,7 @@ struct Nodes {
 
 /// An opened (downloaded header + hash table, mounted squashfs) package.
 struct Opened {
-    remote: Arc<RemoteFile>,
+    image: Image,
     sq: Mutex<Squashfs>,
     /// squashfs inode number of the root directory
     root_n: u32,
@@ -231,6 +270,8 @@ pub struct Package {
     /// Background filling after a failure: not before `.0`; `.1` is the
     /// next delay (doubling up to an hour, reset on success).
     fill_backoff: Mutex<(Option<Instant>, Duration)>,
+    /// A local unsigned squashfs image at `local` (see `Config::unsigned`).
+    unsigned: bool,
     state: Mutex<State>,
 }
 
@@ -251,6 +292,41 @@ fn not_found_or(e: fstool::Error) -> Error {
 }
 
 impl Package {
+    /// An unsigned local squashfs image at `path`, of `size` bytes with
+    /// `inodes` inodes, named `name` (full name, `.os.arch` included).
+    /// `key` identifies this version of the file (path, size, mtime).
+    pub(crate) fn new_unsigned(
+        name: String,
+        key: [u8; 32],
+        path: PathBuf,
+        size: u64,
+        inodes: u32,
+        archos: crate::osarch::ArchOs,
+        net: Arc<Net>,
+    ) -> Package {
+        let mut meta = String::from("{\"full_name\":");
+        crate::json::write_str(&mut meta, &name);
+        meta.push_str(",\"unsigned\":true}");
+        let mut p = Package::new(
+            name,
+            key,
+            size,
+            inodes,
+            path.to_string_lossy().into_owned(),
+            format!("file://{}", path.display()),
+            net,
+            path,
+            Vec::new(),
+            Vec::new(),
+            meta.into_bytes(),
+            archos,
+        );
+        p.unsigned = true;
+        // nothing to download
+        p.complete = AtomicBool::new(true);
+        p
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         name: String,
@@ -283,6 +359,7 @@ impl Package {
             last_used: AtomicU64::new(0),
             complete: AtomicBool::new(false),
             fill_backoff: Mutex::new((None, FILL_RETRY_MIN)),
+            unsigned: false,
             state: Mutex::new(State::Closed),
         }
     }
@@ -360,9 +437,16 @@ impl Package {
         }
     }
 
+    /// Whether this is an unsigned local image (see
+    /// [`Config::unsigned`](crate::Config::unsigned)) rather than a signed,
+    /// verified repository package.
+    pub fn is_unsigned(&self) -> bool {
+        self.unsigned
+    }
+
     /// Whether the package image is currently open in this process.
     pub fn is_open(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), State::Open(_))
+        matches!(*self.state.lock_or_recover(), State::Open(_))
     }
 
     /// Unload the package from memory if it was not used since `cutoff`:
@@ -370,7 +454,7 @@ impl Package {
     /// cache file stays, and the next access reopens it from disk (inode
     /// numbers are unchanged). Returns whether it was unloaded.
     pub(crate) fn unload_if_idle(&self, cutoff: SystemTime) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock_or_recover();
         if !matches!(*st, State::Open(_)) || self.last_used().is_some_and(|t| t >= cutoff) {
             return false;
         }
@@ -392,19 +476,22 @@ impl Package {
         if self.complete.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        if let (Some(until), _) = *self.fill_backoff.lock().unwrap()
+        if let (Some(until), _) = *self.fill_backoff.lock_or_recover()
             && Instant::now() < until
         {
             return Ok(None);
         }
-        let o = match &*self.state.lock().unwrap() {
+        let o = match &*self.state.lock_or_recover() {
             State::Open(o) => o.clone(),
             _ => return Ok(None),
         };
-        let f = match o.remote.fill(max_download, 16 << 20) {
+        let Image::Remote(remote) = &o.image else {
+            return Ok(None);
+        };
+        let f = match remote.fill(max_download, 16 << 20) {
             Ok(f) => f,
             Err(e) => {
-                let mut b = self.fill_backoff.lock().unwrap();
+                let mut b = self.fill_backoff.lock_or_recover();
                 let delay = b.1;
                 *b = (
                     Some(Instant::now() + delay),
@@ -413,7 +500,7 @@ impl Package {
                 return Err(e);
             }
         };
-        *self.fill_backoff.lock().unwrap() = (None, FILL_RETRY_MIN);
+        *self.fill_backoff.lock_or_recover() = (None, FILL_RETRY_MIN);
         if f.complete {
             self.complete.store(true, Ordering::Relaxed);
             crate::log!("apkgdb: {} is fully downloaded", self.name);
@@ -428,7 +515,11 @@ impl Package {
     /// `cutoff`, closing it first. The next access reopens it and fetches
     /// again.
     pub(crate) fn evict_if_idle(&self, cutoff: SystemTime) -> Result<Evict> {
-        let mut st = self.state.lock().unwrap();
+        if self.unsigned {
+            // not a cache file: never deleted
+            return Ok(Evict::Absent);
+        }
+        let mut st = self.state.lock_or_recover();
         if let Some(t) = self.last_used()
             && t >= cutoff
         {
@@ -462,7 +553,7 @@ impl Package {
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_secs().max(1));
         self.last_used.store(now, Ordering::Relaxed);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock_or_recover();
         match &*st {
             State::Open(o) => return Ok(o.clone()),
             State::Failed(when, msg) if when.elapsed() < RETRY_AFTER => {
@@ -485,32 +576,40 @@ impl Package {
     }
 
     fn do_open(&self) -> Result<Opened> {
-        let remote = Arc::new(RemoteFile::open(
-            self.net.clone(),
-            &self.url,
-            &self.local,
-            &self.header,
-            &self.sig,
-            Some(&self.meta),
-            &self.hash,
-            self.size,
-        )?);
+        let image = if self.unsigned {
+            let f = std::fs::File::open(&self.local)?;
+            let len = f.metadata()?.len();
+            Image::Local(Arc::new(LocalImage {
+                file: crate::remote::pio::PFile::new(f),
+                len,
+            }))
+        } else {
+            Image::Remote(Arc::new(RemoteFile::open(
+                self.net.clone(),
+                &self.url,
+                &self.local,
+                &self.header,
+                &self.sig,
+                Some(&self.meta),
+                &self.hash,
+                self.size,
+            )?))
+        };
         let mut dev = PkgDevice {
-            remote: remote.clone(),
+            image: image.clone(),
             pos: 0,
         };
         let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
         let root = sq.inode_meta(&mut dev, "/").map_err(Error::fs)?;
         let opened = Opened {
-            remote,
+            image,
             sq: Mutex::new(sq),
             root_n: root.inode_number,
             nodes: Mutex::new(Nodes::default()),
         };
         opened
             .nodes
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .paths
             .insert(1, "/".to_string());
         Ok(opened)
@@ -518,7 +617,10 @@ impl Package {
 
     /// Download and verify the whole package into the local cache.
     pub fn fetch_all(&self) -> Result<()> {
-        self.opened()?.remote.fetch_all()
+        match &self.opened()?.image {
+            Image::Remote(r) => r.fetch_all(),
+            Image::Local(_) => Ok(()),
+        }
     }
 
     // ---- path API -------------------------------------------------------
@@ -549,8 +651,7 @@ impl Package {
     pub fn read_link(&self, path: &str) -> Result<String> {
         let o = self.opened()?;
         let mut dev = o.dev();
-        o.sq.lock()
-            .unwrap()
+        o.sq.lock_or_recover()
             .read_symlink(&mut dev, &Self::norm(path))
             .map_err(not_found_or)
     }
@@ -599,8 +700,7 @@ impl Package {
         let o = self.opened()?;
         let p = o.path_of(ino)?;
         let mut dev = o.dev();
-        o.sq.lock()
-            .unwrap()
+        o.sq.lock_or_recover()
             .read_symlink(&mut dev, &p)
             .map_err(not_found_or)
     }
@@ -617,7 +717,7 @@ impl Package {
 impl Opened {
     fn dev(&self) -> PkgDevice {
         PkgDevice {
-            remote: self.remote.clone(),
+            image: self.image.clone(),
             pos: 0,
         }
     }
@@ -633,7 +733,7 @@ impl Opened {
     }
 
     fn path_of(&self, ino: u32) -> Result<String> {
-        if let Some(p) = self.nodes.lock().unwrap().paths.get(&ino) {
+        if let Some(p) = self.nodes.lock_or_recover().paths.get(&ino) {
             return Ok(p.clone());
         }
         self.discover(ino)
@@ -659,8 +759,7 @@ impl Opened {
 
     fn path_of_known(&self, ino: u32) -> Result<String> {
         self.nodes
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .paths
             .get(&ino)
             .cloned()
@@ -671,8 +770,7 @@ impl Opened {
         let mut dev = self.dev();
         let m = self
             .sq
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .inode_meta(&mut dev, path)
             .map_err(not_found_or)?;
         let ino = self.to_local(m.inode_number);
@@ -685,7 +783,7 @@ impl Opened {
             mtime: m.mtime,
             size: m.file_size,
         };
-        let mut nodes = self.nodes.lock().unwrap();
+        let mut nodes = self.nodes.lock_or_recover();
         nodes.paths.entry(ino).or_insert_with(|| path.to_string());
         nodes.attrs.insert(ino, a.clone());
         Ok(a)
@@ -693,7 +791,7 @@ impl Opened {
 
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     fn node_attr(&self, ino: u32) -> Result<Attr> {
-        if let Some(a) = self.nodes.lock().unwrap().attrs.get(&ino) {
+        if let Some(a) = self.nodes.lock_or_recover().attrs.get(&ino) {
             return Ok(a.clone());
         }
         let p = self.path_of(ino)?;
@@ -701,15 +799,14 @@ impl Opened {
     }
 
     fn node_readdir(&self, ino: u32) -> Result<Arc<Vec<DirEntry>>> {
-        if let Some(d) = self.nodes.lock().unwrap().dirs.get(&ino) {
+        if let Some(d) = self.nodes.lock_or_recover().dirs.get(&ino) {
             return Ok(d.clone());
         }
         let p = self.path_of(ino)?;
         let mut dev = self.dev();
         let raw = self
             .sq
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .list_path(&mut dev, &p)
             .map_err(not_found_or)?;
         let list: Vec<DirEntry> = raw
@@ -721,7 +818,7 @@ impl Opened {
             })
             .collect();
         let list = Arc::new(list);
-        let mut nodes = self.nodes.lock().unwrap();
+        let mut nodes = self.nodes.lock_or_recover();
         for e in list.iter() {
             nodes.paths.entry(e.ino).or_insert_with(|| {
                 if p == "/" {
@@ -747,7 +844,7 @@ impl Opened {
 
     fn read_path(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let mut dev = self.dev();
-        let sq = self.sq.lock().unwrap();
+        let sq = self.sq.lock_or_recover();
         let mut h = sq
             .open_file_read_handle(&mut dev, path)
             .map_err(not_found_or)?;
