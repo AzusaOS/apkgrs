@@ -25,9 +25,9 @@ first-party [`rsurl`](https://crates.io/crates/rsurl) (HTTP/TLS),
 [`compcol`](https://crates.io/crates/compcol) for decompression) and, with the
 `fuse` or `tools` feature, [`oscall`](https://crates.io/crates/oscall) (system
 calls without libc). The FUSE server talks to `/dev/fuse` directly, without
-libfuse. Release binaries (x86_64 and aarch64) are built for the libc-free
-`x86_64-unknown-linux-fullrust` and `aarch64-unknown-linux-fullrust`
-targets, so they run on any Linux kernel with nothing else installed.
+libfuse. Release binaries (x86_64, aarch64, i686 and armv7) are built for
+the libc-free fullrust targets, so they run on any Linux kernel with nothing
+else installed.
 
 ## Using the daemon
 

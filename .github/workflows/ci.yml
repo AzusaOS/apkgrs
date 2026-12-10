@@ -44,23 +44,37 @@ jobs:
           key: msrv
       - run: cargo check --all-targets --features bin,tools
 
-  aarch64:
-    name: Static libc-free build (fullrust, aarch64)
+  # The other release architectures (x86_64 is built and VM-tested below).
+  cross:
+    name: Static libc-free build (fullrust, ${{ matrix.arch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-unknown-linux-fullrust
+            machine: "ARM aarch64"
+          - arch: i686
+            target: i686-unknown-linux-fullrust
+            machine: "Intel (80386|i386)"
+          - arch: armv7
+            target: armv7-unknown-linux-fullrusteabihf
+            machine: "ARM, EABI5"
     steps:
       - uses: actions/checkout@v7
       - name: Build with the fullrust toolchain
         uses: KarpelesLab/fullrust@master
         with:
           image: ghcr.io/karpeleslab/fullrust:latest
-          target: aarch64-unknown-linux-fullrust
+          target: ${{ matrix.target }}
           args: --release --features bin,tools
       - name: Check the binaries are static
         run: |
           for b in apkg apkg-index apkg-convert; do
-            f=target/aarch64-unknown-linux-fullrust/release/$b
+            f=target/${{ matrix.target }}/release/$b
             file "$f"
-            file "$f" | grep -q 'ARM aarch64.*statically linked' || { echo "::error::$b is not a static aarch64 binary"; exit 1; }
+            file "$f" | grep -Eq '${{ matrix.machine }}.*statically linked' || { echo "::error::$b is not a static ${{ matrix.arch }} binary"; exit 1; }
           done
 
   fullrust:

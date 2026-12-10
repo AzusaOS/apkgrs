@@ -21,8 +21,9 @@ env:
 
 jobs:
   # Fully static, libc-free binaries built with the fullrust toolchain, for
-  # every architecture AzusaOS runs on: they run on any Linux kernel with
-  # nothing else installed. There are no glibc builds.
+  # every architecture it supports (x86_64, aarch64, i686, armv7): they run
+  # on any Linux kernel with nothing else installed. There are no glibc
+  # builds. The .bz2 names follow Go's GOARCH (amd64, arm64, 386, arm).
   fullrust:
     name: build linux-${{ matrix.arch }} (fullrust)
     runs-on: ubuntu-latest
@@ -36,6 +37,12 @@ jobs:
           - arch: aarch64
             target: aarch64-unknown-linux-fullrust
             goarch: arm64
+          - arch: i686
+            target: i686-unknown-linux-fullrust
+            goarch: "386"
+          - arch: armv7
+            target: armv7-unknown-linux-fullrusteabihf
+            goarch: arm
     steps:
       - uses: actions/checkout@v7
         with:

@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Release binaries for i686 and armv7 too, built with fullrust like x86_64
+  and aarch64 (`apkg-<tag>-linux-{i686,armv7}.tar.gz`,
+  `apkg_linux_{386,arm}.bz2`); CI builds every release architecture.
 - The daemon cleans its package cache by default: package files not used
   for 30 days are deleted (hourly, and on `SIGHUP`), instead of keeping
   everything forever. A file's age counts from the last time any process
