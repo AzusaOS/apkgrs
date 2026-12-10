@@ -262,6 +262,9 @@ struct Nodes {
     paths: HashMap<u32, String>,
     attrs: HashMap<u32, Attr>,
     dirs: HashMap<u32, Arc<Dir>>,
+    /// squashfs inode reference of every node seen in a listing (and of
+    /// the root).
+    refs: HashMap<u32, u64>,
 }
 
 /// Most idle `Squashfs` instances kept per package. One is needed per
@@ -352,55 +355,59 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Bounded LRU of open file read handles, by local inode number. Each
-/// handle has its own lock: reads of different files run in parallel,
-/// reads of one file take turns on its cached block.
-struct Handles {
-    map: HashMap<u32, (u64, Arc<Mutex<OwnedHandle>>)>,
+/// Bounded LRU map of shared values. Eviction scans for the oldest entry:
+/// fine for the few hundred entries these hold.
+struct Lru<K, V> {
+    map: HashMap<K, (u64, Arc<V>)>,
     tick: u64,
     cap: usize,
 }
 
-impl Handles {
-    fn new(cap: usize) -> Handles {
-        Handles {
+impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
+    fn new(cap: usize) -> Lru<K, V> {
+        Lru {
             map: HashMap::new(),
             tick: 0,
             cap,
         }
     }
 
-    fn get(&mut self, ino: u32) -> Option<Arc<Mutex<OwnedHandle>>> {
+    fn get(&mut self, k: K) -> Option<Arc<V>> {
         self.tick += 1;
         let tick = self.tick;
-        self.map.get_mut(&ino).map(|e| {
+        self.map.get_mut(&k).map(|e| {
             e.0 = tick;
             e.1.clone()
         })
     }
 
-    /// Cache `h` for `ino` (or return the one another thread cached
+    /// Cache `v` for `k` (or return the one another thread cached
     /// meanwhile), evicting the least recently used beyond the bound.
-    fn insert(&mut self, ino: u32, h: OwnedHandle) -> Arc<Mutex<OwnedHandle>> {
-        if let Some(h) = self.get(ino) {
-            return h;
+    fn insert(&mut self, k: K, v: V) -> Arc<V> {
+        if let Some(v) = self.get(k) {
+            return v;
         }
-        while self.map.len() >= self.cap {
+        while self.map.len() >= self.cap.max(1) {
             let Some(old) = self.map.iter().min_by_key(|e| e.1.0).map(|e| *e.0) else {
                 break;
             };
-            // a read in progress keeps its own reference until it is done
+            // a user of the value keeps its own reference until it is done
             self.map.remove(&old);
         }
-        let h = Arc::new(Mutex::new(h));
-        self.map.insert(ino, (self.tick, h.clone()));
-        h
+        let v = Arc::new(v);
+        self.map.insert(k, (self.tick, v.clone()));
+        v
     }
 
     fn clear(&mut self) {
         self.map.clear();
     }
 }
+
+/// Open file read handles by local inode number. Each handle has its own
+/// lock: reads of different files run in parallel, reads of one file take
+/// turns on its cached block.
+type Handles = Lru<u32, Mutex<OwnedHandle>>;
 
 /// An opened (downloaded header + hash table, mounted squashfs) package.
 struct Opened {
@@ -411,6 +418,7 @@ struct Opened {
     root_n: u32,
     nodes: Mutex<Nodes>,
     handles: Mutex<Handles>,
+    meta: meta::Meta,
 }
 
 /// A `Squashfs` taken from [`Opened::sq_pool`], given back on drop.
@@ -665,6 +673,7 @@ impl Package {
         // the cached file handles (decompressed blocks) go now regardless
         if let State::Open(o) = &*st {
             o.handles.lock_or_recover().clear();
+            o.meta.clear();
         }
         *st = State::Closed;
         true
@@ -753,6 +762,7 @@ impl Package {
         };
         if let State::Open(o) = &*st {
             o.handles.lock_or_recover().clear();
+            o.meta.clear();
         }
         *st = State::Closed;
         Ok(res)
@@ -810,22 +820,21 @@ impl Package {
             pos: 0,
         };
         let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
-        let root = sq.inode_meta(&mut dev, "/").map_err(Error::fs)?;
+        let meta = meta::Meta::new(sq.superblock());
+        let root = meta.inode(&mut dev, meta.root_ref)?;
         let cap =
             (HANDLES_BUDGET / sq.block_size().max(1) as usize).clamp(HANDLES_MIN, HANDLES_MAX);
-        let opened = Opened {
+        let mut nodes = Nodes::default();
+        nodes.paths.insert(1, "/".to_string());
+        nodes.refs.insert(1, meta.root_ref);
+        Ok(Opened {
             image,
             sq_pool: Mutex::new(vec![sq]),
-            root_n: root.inode_number,
-            nodes: Mutex::new(Nodes::default()),
-            handles: Mutex::new(Handles::new(cap)),
-        };
-        opened
-            .nodes
-            .lock_or_recover()
-            .paths
-            .insert(1, "/".to_string());
-        Ok(opened)
+            root_n: root.number,
+            nodes: Mutex::new(nodes),
+            handles: Mutex::new(Lru::new(cap)),
+            meta,
+        })
     }
 
     /// Download and verify the whole package into the local cache.
@@ -989,26 +998,39 @@ impl Opened {
         Ok(ino)
     }
 
+    /// squashfs inode reference of node `ino`.
+    fn inode_ref(&self, ino: u32) -> Result<u64> {
+        if let Some(r) = self.nodes.lock_or_recover().refs.get(&ino) {
+            return Ok(*r);
+        }
+        // never listed: find it (listing every directory on the way)
+        self.discover(ino)?;
+        let r = self.nodes.lock_or_recover().refs.get(&ino).copied();
+        r.ok_or(Error::NotFound)
+    }
+
+    /// Decode inode `ino`, caching its attributes.
+    fn inode(&self, ino: u32) -> Result<(Attr, meta::Inode)> {
+        let r = self.inode_ref(ino)?;
+        let i = self.meta.inode(&mut self.dev(), r)?;
+        let a = Attr {
+            ino: self.to_local(i.number),
+            kind: FileKind::from_entry(i.kind),
+            perm: i.perm,
+            uid: i.uid,
+            gid: i.gid,
+            mtime: i.mtime,
+            size: i.size,
+        };
+        self.nodes.lock_or_recover().attrs.insert(ino, a.clone());
+        Ok((a, i))
+    }
+
     fn node_attr(&self, ino: u32) -> Result<Attr> {
         if let Some(a) = self.nodes.lock_or_recover().attrs.get(&ino) {
             return Ok(a.clone());
         }
-        let path = self.path_of(ino)?;
-        let m = self
-            .sq()?
-            .inode_meta(&mut self.dev(), &path)
-            .map_err(not_found_or)?;
-        let a = Attr {
-            ino: self.to_local(m.inode_number),
-            kind: FileKind::from_entry(m.kind),
-            perm: m.mode,
-            uid: m.uid,
-            gid: m.gid,
-            mtime: m.mtime,
-            size: m.file_size,
-        };
-        self.nodes.lock_or_recover().attrs.insert(ino, a.clone());
-        Ok(a)
+        Ok(self.inode(ino)?.0)
     }
 
     fn node_readdir(&self, ino: u32) -> Result<Arc<Vec<DirEntry>>> {
@@ -1021,22 +1043,26 @@ impl Opened {
             return Ok(d.clone());
         }
         let p = self.path_of(ino)?;
-        let raw = self
-            .sq()?
-            .list_path(&mut self.dev(), &p)
-            .map_err(not_found_or)?;
+        let (_, inode) = self.inode(ino)?;
+        let raw = self.meta.list(&mut self.dev(), &inode)?;
+        let mut refs = Vec::with_capacity(raw.len());
         let list: Vec<DirEntry> = raw
             .into_iter()
-            .map(|e| DirEntry {
-                ino: self.to_local(e.inode),
-                kind: FileKind::from_entry(e.kind),
-                name: e.name,
+            .map(|e| {
+                let ino = self.to_local(e.number);
+                refs.push((ino, e.inode_ref));
+                DirEntry {
+                    ino,
+                    kind: FileKind::from_entry(e.kind),
+                    name: e.name,
+                }
             })
             .collect();
         let dir = Arc::new(Dir::new(list));
         let mut nodes = self.nodes.lock_or_recover();
-        for e in dir.list.iter() {
-            nodes.paths.entry(e.ino).or_insert_with(|| {
+        for (e, (ino, r)) in dir.list.iter().zip(refs) {
+            nodes.refs.entry(ino).or_insert(r);
+            nodes.paths.entry(ino).or_insert_with(|| {
                 if p == "/" {
                     format!("/{}", e.name)
                 } else {
@@ -1070,11 +1096,312 @@ impl Opened {
             None => {
                 let p = self.path_of(ino)?;
                 let h = OwnedHandle::open(&*self.sq()?, self.dev(), &p).map_err(not_found_or)?;
-                self.handles.lock_or_recover().insert(ino, h)
+                self.handles.lock_or_recover().insert(ino, Mutex::new(h))
             }
         };
         let n = h.lock_or_recover().read_at(offset, buf)?;
         Ok(n)
+    }
+}
+
+/// Reading of the squashfs inode and directory tables, by inode reference.
+///
+/// `fstool` (0.5) only resolves nodes by path: every stat re-walks the path
+/// from the root, decompressing every directory listing on the way, so
+/// stat'ing each entry of a large directory is quadratic. This reads the
+/// same on-disk structures, keeping the inode reference of every listed
+/// entry, so an entry's attributes are one inode decode away, through a
+/// bounded cache of decompressed metadata blocks. Results are the same as
+/// `Squashfs::list_path` / `Squashfs::inode_meta` (the tests compare them).
+/// File data and symlink targets are still read with `fstool`.
+mod meta {
+    use super::{Lru, Mutex, PkgDevice};
+    use crate::error::{Error, Result};
+    use crate::sync::LockExt as _;
+    use fstool::block::BlockDevice;
+    use fstool::compression::Algo;
+    use fstool::fs::EntryKind;
+    use fstool::fs::squashfs::{Compression, Superblock};
+    use std::sync::{Arc, OnceLock};
+
+    /// Largest uncompressed metadata block.
+    const METABLOCK: usize = 8192;
+    /// Decompressed metadata blocks kept per package (8 KiB each).
+    const CACHED_BLOCKS: usize = 256;
+
+    fn bad(m: impl Into<String>) -> Error {
+        Error::Squashfs(format!("squashfs: {}", m.into()))
+    }
+
+    fn le16(b: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([b[at], b[at + 1]])
+    }
+
+    fn le32(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
+    }
+
+    fn le64(b: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    /// Kind of a squashfs inode type (basic or extended).
+    fn kind(t: u16) -> EntryKind {
+        match t {
+            1 | 8 => EntryKind::Dir,
+            2 | 9 => EntryKind::Regular,
+            3 | 10 => EntryKind::Symlink,
+            4 | 11 => EntryKind::Block,
+            5 | 12 => EntryKind::Char,
+            6 | 13 => EntryKind::Fifo,
+            7 | 14 => EntryKind::Socket,
+            _ => EntryKind::Unknown,
+        }
+    }
+
+    /// A decoded inode: what an [`Attr`](super::Attr) needs, and where a
+    /// directory's listing is.
+    pub(super) struct Inode {
+        pub kind: EntryKind,
+        pub perm: u16,
+        pub uid: u32,
+        pub gid: u32,
+        pub mtime: u32,
+        pub number: u32,
+        pub size: u64,
+        /// Directories: (block, offset, length) of the listing in the
+        /// directory table.
+        listing: Option<(u32, u16, u32)>,
+    }
+
+    /// A directory entry with its inode reference.
+    pub(super) struct Entry {
+        pub name: String,
+        pub number: u32,
+        pub kind: EntryKind,
+        pub inode_ref: u64,
+    }
+
+    struct Block {
+        data: Vec<u8>,
+        /// Size on disk, header included: the next block follows.
+        on_disk: u64,
+    }
+
+    pub(super) struct Meta {
+        algo: Option<Algo>,
+        inode_table: u64,
+        dir_table: u64,
+        id_table: u64,
+        id_count: u16,
+        pub root_ref: u64,
+        ids: OnceLock<Vec<u32>>,
+        /// By absolute offset.
+        blocks: Mutex<Lru<u64, Block>>,
+    }
+
+    /// Read position in a metadata table.
+    struct Cursor {
+        /// Absolute offset of the current block.
+        block: u64,
+        /// Offset in its uncompressed data.
+        off: usize,
+    }
+
+    impl Meta {
+        pub fn new(sb: &Superblock) -> Meta {
+            let algo = match sb.compression {
+                // squashfs "gzip" is zlib framing
+                Compression::Gzip => Some(Algo::Zlib),
+                Compression::Lzma => Some(Algo::Lzma),
+                Compression::Lzo => Some(Algo::Lzo),
+                Compression::Xz => Some(Algo::Xz),
+                Compression::Lz4 => Some(Algo::Lz4),
+                Compression::Zstd => Some(Algo::Zstd),
+                Compression::Unknown(_) => None,
+            };
+            Meta {
+                algo,
+                inode_table: sb.inode_table_start,
+                dir_table: sb.directory_table_start,
+                id_table: sb.id_table_start,
+                id_count: sb.id_count,
+                root_ref: sb.root_inode,
+                ids: OnceLock::new(),
+                blocks: Mutex::new(Lru::new(CACHED_BLOCKS)),
+            }
+        }
+
+        pub fn clear(&self) {
+            self.blocks.lock_or_recover().clear();
+        }
+
+        fn block(&self, dev: &mut PkgDevice, at: u64) -> Result<Arc<Block>> {
+            if let Some(b) = self.blocks.lock_or_recover().get(at) {
+                return Ok(b);
+            }
+            let mut hdr = [0u8; 2];
+            dev.read_at(at, &mut hdr).map_err(Error::fs)?;
+            let hdr = u16::from_le_bytes(hdr);
+            let len = usize::from(hdr & 0x7fff);
+            if len == 0 || len > METABLOCK {
+                return Err(bad(format!("metadata block at {at} has size {len}")));
+            }
+            let mut raw = vec![0u8; len];
+            dev.read_at(at + 2, &mut raw).map_err(Error::fs)?;
+            let data = if hdr & 0x8000 != 0 {
+                raw
+            } else {
+                let algo = self.algo.ok_or_else(|| bad("unknown compressor"))?;
+                fstool::compression::decompress(algo, &raw, METABLOCK).map_err(Error::fs)?
+            };
+            if data.len() > METABLOCK {
+                return Err(bad(format!("metadata block at {at} too large")));
+            }
+            let b = Block {
+                data,
+                on_disk: 2 + len as u64,
+            };
+            Ok(self.blocks.lock_or_recover().insert(at, b))
+        }
+
+        /// Read `n` bytes at `c`, advancing it across blocks.
+        fn take(&self, dev: &mut PkgDevice, c: &mut Cursor, n: usize) -> Result<Vec<u8>> {
+            let mut out = Vec::with_capacity(n.min(1 << 16));
+            while out.len() < n {
+                let b = self.block(dev, c.block)?;
+                if c.off > b.data.len() {
+                    return Err(bad("metadata offset past its block"));
+                }
+                if c.off == b.data.len() {
+                    c.block = c
+                        .block
+                        .checked_add(b.on_disk)
+                        .ok_or_else(|| bad("metadata offset overflow"))?;
+                    c.off = 0;
+                    continue;
+                }
+                let k = (n - out.len()).min(b.data.len() - c.off);
+                out.extend_from_slice(&b.data[c.off..c.off + k]);
+                c.off += k;
+            }
+            Ok(out)
+        }
+
+        fn ids(&self, dev: &mut PkgDevice) -> Result<&[u32]> {
+            if let Some(v) = self.ids.get() {
+                return Ok(v);
+            }
+            let mut v = Vec::with_capacity(usize::from(self.id_count));
+            if self.id_count > 0 && self.id_table != u64::MAX {
+                let n = usize::from(self.id_count);
+                let blocks = (n * 4).div_ceil(METABLOCK);
+                let mut locs = vec![0u8; blocks * 8];
+                dev.read_at(self.id_table, &mut locs).map_err(Error::fs)?;
+                for i in 0..blocks {
+                    let mut c = Cursor {
+                        block: le64(&locs, i * 8),
+                        off: 0,
+                    };
+                    let want = (n - v.len()).min(METABLOCK / 4);
+                    let b = self.take(dev, &mut c, want * 4)?;
+                    v.extend((0..want).map(|j| le32(&b, j * 4)));
+                }
+            }
+            Ok(self.ids.get_or_init(|| v))
+        }
+
+        fn cursor(table: u64, block: u64, off: u16) -> Result<Cursor> {
+            Ok(Cursor {
+                block: table
+                    .checked_add(block)
+                    .ok_or_else(|| bad("metadata reference overflow"))?,
+                off: usize::from(off),
+            })
+        }
+
+        /// Decode the inode at reference `r` (block << 16 | offset).
+        pub fn inode(&self, dev: &mut PkgDevice, r: u64) -> Result<Inode> {
+            let mut c = Self::cursor(self.inode_table, r >> 16, (r & 0xffff) as u16)?;
+            let h = self.take(dev, &mut c, 16)?;
+            let t = le16(&h, 0);
+            let ids = self.ids(dev)?;
+            let id = |i: u16| ids.get(usize::from(i)).copied().unwrap_or(0);
+            let mut listing = None;
+            let size = match t {
+                1 => {
+                    let b = self.take(dev, &mut c, 16)?;
+                    let size = u32::from(le16(&b, 8)).saturating_sub(3);
+                    listing = Some((le32(&b, 0), le16(&b, 10), size));
+                    u64::from(size)
+                }
+                8 => {
+                    let b = self.take(dev, &mut c, 24)?;
+                    let size = le32(&b, 4).saturating_sub(3);
+                    listing = Some((le32(&b, 8), le16(&b, 18), size));
+                    u64::from(size)
+                }
+                2 => u64::from(le32(&self.take(dev, &mut c, 16)?, 12)),
+                9 => le64(&self.take(dev, &mut c, 16)?, 8),
+                3 | 10 => {
+                    let n = le32(&self.take(dev, &mut c, 8)?, 4);
+                    if n > 65535 {
+                        return Err(bad(format!("symlink target size {n}")));
+                    }
+                    u64::from(n)
+                }
+                4..=7 | 11..=14 => 0,
+                _ => return Err(bad(format!("unknown inode type {t}"))),
+            };
+            Ok(Inode {
+                kind: kind(t),
+                perm: le16(&h, 2),
+                uid: id(le16(&h, 4)),
+                gid: id(le16(&h, 6)),
+                mtime: le32(&h, 8),
+                number: le32(&h, 12),
+                size,
+                listing,
+            })
+        }
+
+        /// Entries of directory inode `dir`.
+        pub fn list(&self, dev: &mut PkgDevice, dir: &Inode) -> Result<Vec<Entry>> {
+            let Some((block, off, size)) = dir.listing else {
+                return Err(bad("not a directory"));
+            };
+            let mut c = Self::cursor(self.dir_table, u64::from(block), off)?;
+            let mut left = size as usize;
+            let mut out = Vec::new();
+            while left >= 12 {
+                let h = self.take(dev, &mut c, 12)?;
+                left -= 12;
+                let count = u64::from(le32(&h, 0)) + 1;
+                let start = u64::from(le32(&h, 4));
+                let base = le32(&h, 8);
+                for _ in 0..count {
+                    if left < 8 {
+                        return Err(bad("directory listing truncated"));
+                    }
+                    let e = self.take(dev, &mut c, 8)?;
+                    left -= 8;
+                    let name_len = usize::from(le16(&e, 6)) + 1;
+                    if left < name_len {
+                        return Err(bad("directory entry name truncated"));
+                    }
+                    let name = String::from_utf8(self.take(dev, &mut c, name_len)?)
+                        .map_err(|e| bad(format!("directory name not utf-8: {e}")))?;
+                    left -= name_len;
+                    out.push(Entry {
+                        name,
+                        number: (i64::from(base) + i64::from(le16(&e, 2) as i16)) as u32,
+                        kind: kind(le16(&e, 4)),
+                        inode_ref: start << 16 | u64::from(le16(&e, 0)),
+                    });
+                }
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1169,6 +1496,35 @@ mod tests {
                 (m.mode, m.uid, m.gid, m.mtime, m.file_size, FileKind::File)
             );
         }
+        // listings and attributes are fstool's, for every node
+        for d in ["/", "/many"] {
+            let ours = p.read_dir(d).unwrap();
+            let theirs = sq.list_path(&mut dev, d).unwrap();
+            assert_eq!(ours.len(), theirs.len());
+            for (a, b) in ours.iter().zip(&theirs) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.kind, FileKind::from_entry(b.kind));
+                let path = format!("{}/{}", d.trim_end_matches('/'), a.name);
+                let m = sq.inode_meta(&mut dev, &path).unwrap();
+                let s = p.stat(&path).unwrap();
+                assert_eq!(
+                    (s.perm, s.uid, s.gid, s.mtime, s.size, s.kind),
+                    (
+                        m.mode,
+                        m.uid,
+                        m.gid,
+                        m.mtime,
+                        m.file_size,
+                        FileKind::from_entry(m.kind)
+                    ),
+                    "{path}"
+                );
+                assert_eq!(s.ino, a.ino);
+            }
+        }
+        let root = sq.inode_meta(&mut dev, "/").unwrap();
+        let r = p.stat("/").unwrap();
+        assert_eq!((r.perm, r.size), (root.mode, root.file_size));
         let l = p.read_dir("/many").unwrap();
         assert_eq!(l.len(), 41);
         let o = p.opened().unwrap();
