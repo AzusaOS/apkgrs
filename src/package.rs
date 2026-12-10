@@ -1,5 +1,5 @@
 //! A single package: lazily downloaded, verified, and browsable through its
-//! squashfs image (read with `fstool`).
+//! squashfs image (superblock validated by `fstool`, tables read in `meta`).
 //!
 //! Two APIs are offered:
 //!
@@ -267,93 +267,8 @@ struct Nodes {
     refs: HashMap<u32, u64>,
 }
 
-/// Most idle `Squashfs` instances kept per package. One is needed per
-/// concurrent metadata operation (`Squashfs` is not `Sync`); opening one
-/// only reads the 96-byte superblock, but each lazily loads its own id
-/// table, so idle ones are kept for reuse.
-const SQ_POOL: usize = 8;
-
-/// Memory budget for the cached decompressed blocks of the open file
-/// handles of one package (each holds about one block); the number of
-/// handles is this divided by the image's block size, within
-/// `HANDLES_MIN..=HANDLES_MAX`.
-const HANDLES_BUDGET: usize = 8 << 20;
-const HANDLES_MIN: usize = 4;
-const HANDLES_MAX: usize = 128;
-
-/// `Read + Seek + Send`, to type-erase fstool's file read handle (its type
-/// lives in a private module and cannot be named).
-trait ReadSeek: Read + Seek + Send {}
-impl<T: Read + Seek + Send> ReadSeek for T {}
-
-/// A file read handle together with the device it borrows.
-///
-/// fstool's read handle borrows `&'a mut dyn BlockDevice` for its whole
-/// life, and keeps the last decompressed block and the fragment tail of
-/// its file: keeping it between reads is what saves decompressing the same
-/// data again. To keep it, it is stored with the device it borrows: the
-/// device lives in its own heap allocation, owned through a raw pointer
-/// (so no `Box` asserting uniqueness is moved while the borrow exists),
-/// is never accessed by this struct while the handle lives, and is freed
-/// in `drop` only after the handle is.
-struct OwnedHandle {
-    /// Borrows `*dev`; dropped first (see `Drop`).
-    handle: std::mem::ManuallyDrop<Box<dyn ReadSeek>>,
-    /// From `Box::into_raw`; freed in `Drop`.
-    dev: *mut PkgDevice,
-}
-
-// SAFETY: the handle is `Send`, and `dev` is a uniquely owned `PkgDevice`
-// (which is `Send`) only ever reached through the handle.
-unsafe impl Send for OwnedHandle {}
-
-impl OwnedHandle {
-    /// Open the regular file at `path` on its own device.
-    fn open(sq: &Squashfs, dev: PkgDevice, path: &str) -> fstool::Result<OwnedHandle> {
-        let dev = Box::into_raw(Box::new(dev));
-        // SAFETY: `dev` is a fresh, valid allocation; the only reference
-        // made to it is this one, which the handle keeps, and the
-        // allocation outlives the handle (freed in `drop`, after it).
-        let devref: &'static mut PkgDevice = unsafe { &mut *dev };
-        match sq.open_file_read_handle(devref, path) {
-            Ok(h) => Ok(OwnedHandle {
-                handle: std::mem::ManuallyDrop::new(Box::new(h)),
-                dev,
-            }),
-            Err(e) => {
-                // SAFETY: the error borrows nothing; the reference above is
-                // dead, so the allocation can be freed.
-                drop(unsafe { Box::from_raw(dev) });
-                Err(e)
-            }
-        }
-    }
-
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let h = &mut **self.handle;
-        h.seek(SeekFrom::Start(offset))?;
-        let mut done = 0;
-        while done < buf.len() {
-            match h.read(&mut buf[done..])? {
-                0 => break,
-                n => done += n,
-            }
-        }
-        Ok(done)
-    }
-}
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        // SAFETY: the handle is dropped exactly once, here, before the
-        // device it borrows; then the device allocation from
-        // `Box::into_raw` is freed, with no reference to it left.
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut self.handle);
-            drop(Box::from_raw(self.dev));
-        }
-    }
-}
+/// Decoded file inodes kept per package (block lists: 4 bytes a block).
+const CACHED_FILES: usize = 256;
 
 /// Bounded LRU map of shared values. Eviction scans for the oldest entry:
 /// fine for the few hundred entries these hold.
@@ -404,45 +319,15 @@ impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
     }
 }
 
-/// Open file read handles by local inode number. Each handle has its own
-/// lock: reads of different files run in parallel, reads of one file take
-/// turns on its cached block.
-type Handles = Lru<u32, Mutex<OwnedHandle>>;
-
 /// An opened (downloaded header + hash table, mounted squashfs) package.
 struct Opened {
     image: Image,
-    /// Idle `Squashfs` instances (see [`SQ_POOL`]).
-    sq_pool: Mutex<Vec<Squashfs>>,
     /// squashfs inode number of the root directory
     root_n: u32,
     nodes: Mutex<Nodes>,
-    handles: Mutex<Handles>,
+    /// Decoded regular file inodes, by local inode number.
+    files: Mutex<Lru<u32, meta::File>>,
     meta: meta::Meta,
-}
-
-/// A `Squashfs` taken from [`Opened::sq_pool`], given back on drop.
-struct SqGuard<'a> {
-    o: &'a Opened,
-    sq: Option<Squashfs>,
-}
-
-impl std::ops::Deref for SqGuard<'_> {
-    type Target = Squashfs;
-    fn deref(&self) -> &Squashfs {
-        self.sq.as_ref().expect("taken until drop")
-    }
-}
-
-impl Drop for SqGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(sq) = self.sq.take() {
-            let mut pool = self.o.sq_pool.lock_or_recover();
-            if pool.len() < SQ_POOL {
-                pool.push(sq);
-            }
-        }
-    }
 }
 
 enum State {
@@ -492,13 +377,6 @@ impl std::fmt::Debug for Package {
             .field("name", &self.name)
             .field("path", &self.rel_path)
             .finish()
-    }
-}
-
-fn not_found_or(e: fstool::Error) -> Error {
-    match &e {
-        fstool::Error::InvalidArgument(m) if m.contains("no such entry") => Error::NotFound,
-        _ => Error::fs(e),
     }
 }
 
@@ -670,9 +548,9 @@ impl Package {
             return false;
         }
         // a read in progress keeps its own reference until it is done;
-        // the cached file handles (decompressed blocks) go now regardless
+        // the caches (decompressed blocks) go now regardless
         if let State::Open(o) = &*st {
-            o.handles.lock_or_recover().clear();
+            o.files.lock_or_recover().clear();
             o.meta.clear();
         }
         *st = State::Closed;
@@ -761,7 +639,7 @@ impl Package {
             Err(e) => return Err(e.into()),
         };
         if let State::Open(o) = &*st {
-            o.handles.lock_or_recover().clear();
+            o.files.lock_or_recover().clear();
             o.meta.clear();
         }
         *st = State::Closed;
@@ -821,18 +699,15 @@ impl Package {
         };
         let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
         let meta = meta::Meta::new(sq.superblock());
-        let root = meta.inode(&mut dev, meta.root_ref)?;
-        let cap =
-            (HANDLES_BUDGET / sq.block_size().max(1) as usize).clamp(HANDLES_MIN, HANDLES_MAX);
+        let root = meta.inode(&image, meta.root_ref)?;
         let mut nodes = Nodes::default();
         nodes.paths.insert(1, "/".to_string());
         nodes.refs.insert(1, meta.root_ref);
         Ok(Opened {
             image,
-            sq_pool: Mutex::new(vec![sq]),
             root_n: root.number,
             nodes: Mutex::new(nodes),
-            handles: Mutex::new(Lru::new(cap)),
+            files: Mutex::new(Lru::new(CACHED_FILES)),
             meta,
         })
     }
@@ -923,26 +798,6 @@ impl Package {
 }
 
 impl Opened {
-    fn dev(&self) -> PkgDevice {
-        PkgDevice {
-            image: self.image.clone(),
-            pos: 0,
-        }
-    }
-
-    /// A `Squashfs` for this image, for the duration of one operation.
-    fn sq(&self) -> Result<SqGuard<'_>> {
-        let sq = self.sq_pool.lock_or_recover().pop();
-        let sq = match sq {
-            Some(sq) => sq,
-            None => Squashfs::open(&mut self.dev()).map_err(Error::fs)?,
-        };
-        Ok(SqGuard {
-            o: self,
-            sq: Some(sq),
-        })
-    }
-
     fn to_local(&self, n: u32) -> u32 {
         if n == self.root_n {
             1
@@ -1012,7 +867,7 @@ impl Opened {
     /// Decode inode `ino`, caching its attributes.
     fn inode(&self, ino: u32) -> Result<(Attr, meta::Inode)> {
         let r = self.inode_ref(ino)?;
-        let i = self.meta.inode(&mut self.dev(), r)?;
+        let i = self.meta.inode(&self.image, r)?;
         let a = Attr {
             ino: self.to_local(i.number),
             kind: FileKind::from_entry(i.kind),
@@ -1044,7 +899,7 @@ impl Opened {
         }
         let p = self.path_of(ino)?;
         let (_, inode) = self.inode(ino)?;
-        let raw = self.meta.list(&mut self.dev(), &inode)?;
+        let raw = self.meta.list(&self.image, &inode)?;
         let mut refs = Vec::with_capacity(raw.len());
         let list: Vec<DirEntry> = raw
             .into_iter()
@@ -1081,44 +936,42 @@ impl Opened {
     }
 
     fn readlink(&self, ino: u32) -> Result<String> {
-        let p = self.path_of(ino)?;
-        self.sq()?
-            .read_symlink(&mut self.dev(), &p)
-            .map_err(not_found_or)
+        let r = self.inode_ref(ino)?;
+        self.meta.symlink(&self.image, r)
     }
 
-    /// Read from file node `ino` through its cached read handle (opened on
-    /// first use, kept while recently used).
+    /// Read from file node `ino`.
     fn read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let cached = self.handles.lock_or_recover().get(ino);
-        let h = match cached {
-            Some(h) => h,
+        let cached = self.files.lock_or_recover().get(ino);
+        let f = match cached {
+            Some(f) => f,
             None => {
-                let p = self.path_of(ino)?;
-                let h = OwnedHandle::open(&*self.sq()?, self.dev(), &p).map_err(not_found_or)?;
-                self.handles.lock_or_recover().insert(ino, Mutex::new(h))
+                let r = self.inode_ref(ino)?;
+                let f = self.meta.file(&self.image, r)?;
+                self.files.lock_or_recover().insert(ino, f)
             }
         };
-        let n = h.lock_or_recover().read_at(offset, buf)?;
-        Ok(n)
+        self.meta.read(&self.image, &f, offset, buf)
     }
 }
 
-/// Reading of the squashfs inode and directory tables, by inode reference.
+/// Reading of a squashfs image by inode reference.
 ///
-/// `fstool` (0.5) only resolves nodes by path: every stat re-walks the path
-/// from the root, decompressing every directory listing on the way, so
-/// stat'ing each entry of a large directory is quadratic. This reads the
-/// same on-disk structures, keeping the inode reference of every listed
-/// entry, so an entry's attributes are one inode decode away, through a
-/// bounded cache of decompressed metadata blocks. Results are the same as
-/// `Squashfs::list_path` / `Squashfs::inode_meta` (the tests compare them).
-/// File data and symlink targets are still read with `fstool`.
+/// `fstool` (0.5) resolves nodes by path only: every stat or file open
+/// re-walks the path from the root, decompressing every directory listing
+/// on the way (stat'ing each entry of a large directory is quadratic), and
+/// its file handles borrow the device mutably, so they can neither be
+/// shared between threads nor share decompressed fragment blocks. This
+/// reads the same on-disk structures directly: listed entries keep their
+/// inode reference, so an entry is one inode decode away, and decompressed
+/// metadata and data blocks are kept in bounded caches shared by every
+/// reader of the package. `fstool` still decodes and validates the
+/// superblock. Results are the same as `Squashfs::list_path`,
+/// `inode_meta`, `read_symlink` and file reads (the tests compare them).
 mod meta {
-    use super::{Lru, Mutex, PkgDevice};
+    use super::{Image, Lru, Mutex};
     use crate::error::{Error, Result};
     use crate::sync::LockExt as _;
-    use fstool::block::BlockDevice;
     use fstool::compression::Algo;
     use fstool::fs::EntryKind;
     use fstool::fs::squashfs::{Compression, Superblock};
@@ -1127,7 +980,16 @@ mod meta {
     /// Largest uncompressed metadata block.
     const METABLOCK: usize = 8192;
     /// Decompressed metadata blocks kept per package (8 KiB each).
-    const CACHED_BLOCKS: usize = 256;
+    const CACHED_METABLOCKS: usize = 256;
+    /// Memory for the decompressed data (and fragment) blocks kept per
+    /// package; the number of blocks is this divided by the block size.
+    const DATA_CACHE: usize = 8 << 20;
+    /// Fewest data blocks kept, whatever the block size.
+    const DATA_CACHE_MIN: usize = 4;
+    /// Absolute bound on the block list of one file (as fstool's).
+    const MAX_BLOCKS: u64 = 16 << 20;
+    /// Bit of a block or fragment size word: stored uncompressed.
+    const UNCOMPRESSED: u32 = 1 << 24;
 
     fn bad(m: impl Into<String>) -> Error {
         Error::Squashfs(format!("squashfs: {}", m.into()))
@@ -1143,6 +1005,17 @@ mod meta {
 
     fn le64(b: &[u8], at: usize) -> u64 {
         u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
+    }
+
+    /// Fill `buf` from the image at `offset`.
+    fn read_exact(img: &Image, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if img.read_at(offset, buf)? != buf.len() {
+            return Err(bad(format!(
+                "{} bytes at {offset} are past the end of the image",
+                buf.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Kind of a squashfs inode type (basic or extended).
@@ -1182,6 +1055,18 @@ mod meta {
         pub inode_ref: u64,
     }
 
+    /// Where a regular file's data is.
+    pub(super) struct File {
+        size: u64,
+        /// Size word of each full block (the last one may be partial when
+        /// there is no fragment).
+        blocks: Vec<u32>,
+        /// Image offset of each block.
+        offsets: Vec<u64>,
+        /// (fragment index, offset in the fragment block) of the tail.
+        fragment: Option<(u32, u32)>,
+    }
+
     struct Block {
         data: Vec<u8>,
         /// Size on disk, header included: the next block follows.
@@ -1190,14 +1075,19 @@ mod meta {
 
     pub(super) struct Meta {
         algo: Option<Algo>,
+        block_size: u32,
         inode_table: u64,
         dir_table: u64,
         id_table: u64,
         id_count: u16,
+        fragment_table: u64,
+        fragment_count: u32,
         pub root_ref: u64,
         ids: OnceLock<Vec<u32>>,
-        /// By absolute offset.
-        blocks: Mutex<Lru<u64, Block>>,
+        /// Metadata blocks by absolute offset.
+        metablocks: Mutex<Lru<u64, Block>>,
+        /// Decompressed data and fragment blocks by absolute offset.
+        data: Mutex<Lru<u64, Vec<u8>>>,
     }
 
     /// Read position in a metadata table.
@@ -1220,56 +1110,83 @@ mod meta {
                 Compression::Zstd => Some(Algo::Zstd),
                 Compression::Unknown(_) => None,
             };
+            // fstool validated it: a power of two in 4 KiB..=1 MiB
+            let blocks = (DATA_CACHE / sb.block_size.max(1) as usize).max(DATA_CACHE_MIN);
             Meta {
                 algo,
+                block_size: sb.block_size,
                 inode_table: sb.inode_table_start,
                 dir_table: sb.directory_table_start,
                 id_table: sb.id_table_start,
                 id_count: sb.id_count,
+                fragment_table: sb.fragment_table_start,
+                fragment_count: sb.fragment_count,
                 root_ref: sb.root_inode,
                 ids: OnceLock::new(),
-                blocks: Mutex::new(Lru::new(CACHED_BLOCKS)),
+                metablocks: Mutex::new(Lru::new(CACHED_METABLOCKS)),
+                data: Mutex::new(Lru::new(blocks)),
             }
         }
 
-        pub fn clear(&self) {
-            self.blocks.lock_or_recover().clear();
+        /// Bound the caches to `meta` metadata and `data` data blocks.
+        #[cfg(test)]
+        pub fn set_caps(&self, meta: usize, data: usize) {
+            self.metablocks.lock_or_recover().cap = meta;
+            self.data.lock_or_recover().cap = data;
         }
 
-        fn block(&self, dev: &mut PkgDevice, at: u64) -> Result<Arc<Block>> {
-            if let Some(b) = self.blocks.lock_or_recover().get(at) {
+        /// Number of cached metadata and data blocks.
+        #[cfg(test)]
+        pub fn cached(&self) -> (usize, usize) {
+            (
+                self.metablocks.lock_or_recover().map.len(),
+                self.data.lock_or_recover().map.len(),
+            )
+        }
+
+        /// Drop the cached blocks.
+        pub fn clear(&self) {
+            self.metablocks.lock_or_recover().clear();
+            self.data.lock_or_recover().clear();
+        }
+
+        fn decompress(&self, raw: Vec<u8>, compressed: bool, max: usize) -> Result<Vec<u8>> {
+            if !compressed {
+                return Ok(raw);
+            }
+            let algo = self.algo.ok_or_else(|| bad("unknown compressor"))?;
+            fstool::compression::decompress(algo, &raw, max).map_err(Error::fs)
+        }
+
+        fn metablock(&self, img: &Image, at: u64) -> Result<Arc<Block>> {
+            if let Some(b) = self.metablocks.lock_or_recover().get(at) {
                 return Ok(b);
             }
             let mut hdr = [0u8; 2];
-            dev.read_at(at, &mut hdr).map_err(Error::fs)?;
+            read_exact(img, at, &mut hdr)?;
             let hdr = u16::from_le_bytes(hdr);
             let len = usize::from(hdr & 0x7fff);
             if len == 0 || len > METABLOCK {
                 return Err(bad(format!("metadata block at {at} has size {len}")));
             }
             let mut raw = vec![0u8; len];
-            dev.read_at(at + 2, &mut raw).map_err(Error::fs)?;
-            let data = if hdr & 0x8000 != 0 {
-                raw
-            } else {
-                let algo = self.algo.ok_or_else(|| bad("unknown compressor"))?;
-                fstool::compression::decompress(algo, &raw, METABLOCK).map_err(Error::fs)?
-            };
+            read_exact(img, at + 2, &mut raw)?;
+            let data = self.decompress(raw, hdr & 0x8000 == 0, METABLOCK)?;
             if data.len() > METABLOCK {
-                return Err(bad(format!("metadata block at {at} too large")));
+                return Err(bad(format!("metadata block at {at} is too large")));
             }
             let b = Block {
                 data,
                 on_disk: 2 + len as u64,
             };
-            Ok(self.blocks.lock_or_recover().insert(at, b))
+            Ok(self.metablocks.lock_or_recover().insert(at, b))
         }
 
         /// Read `n` bytes at `c`, advancing it across blocks.
-        fn take(&self, dev: &mut PkgDevice, c: &mut Cursor, n: usize) -> Result<Vec<u8>> {
+        fn take(&self, img: &Image, c: &mut Cursor, n: usize) -> Result<Vec<u8>> {
             let mut out = Vec::with_capacity(n.min(1 << 16));
             while out.len() < n {
-                let b = self.block(dev, c.block)?;
+                let b = self.metablock(img, c.block)?;
                 if c.off > b.data.len() {
                     return Err(bad("metadata offset past its block"));
                 }
@@ -1288,7 +1205,7 @@ mod meta {
             Ok(out)
         }
 
-        fn ids(&self, dev: &mut PkgDevice) -> Result<&[u32]> {
+        fn ids(&self, img: &Image) -> Result<&[u32]> {
             if let Some(v) = self.ids.get() {
                 return Ok(v);
             }
@@ -1297,14 +1214,14 @@ mod meta {
                 let n = usize::from(self.id_count);
                 let blocks = (n * 4).div_ceil(METABLOCK);
                 let mut locs = vec![0u8; blocks * 8];
-                dev.read_at(self.id_table, &mut locs).map_err(Error::fs)?;
+                read_exact(img, self.id_table, &mut locs)?;
                 for i in 0..blocks {
                     let mut c = Cursor {
                         block: le64(&locs, i * 8),
                         off: 0,
                     };
                     let want = (n - v.len()).min(METABLOCK / 4);
-                    let b = self.take(dev, &mut c, want * 4)?;
+                    let b = self.take(img, &mut c, want * 4)?;
                     v.extend((0..want).map(|j| le32(&b, j * 4)));
                 }
             }
@@ -1320,36 +1237,37 @@ mod meta {
             })
         }
 
-        /// Decode the inode at reference `r` (block << 16 | offset).
-        pub fn inode(&self, dev: &mut PkgDevice, r: u64) -> Result<Inode> {
+        /// Cursor on the inode at reference `r` (block << 16 | offset),
+        /// and its 16-byte common header.
+        fn header(&self, img: &Image, r: u64) -> Result<(Cursor, Vec<u8>)> {
             let mut c = Self::cursor(self.inode_table, r >> 16, (r & 0xffff) as u16)?;
-            let h = self.take(dev, &mut c, 16)?;
+            let h = self.take(img, &mut c, 16)?;
+            Ok((c, h))
+        }
+
+        /// Decode the inode at reference `r`.
+        pub fn inode(&self, img: &Image, r: u64) -> Result<Inode> {
+            let (mut c, h) = self.header(img, r)?;
             let t = le16(&h, 0);
-            let ids = self.ids(dev)?;
+            let ids = self.ids(img)?;
             let id = |i: u16| ids.get(usize::from(i)).copied().unwrap_or(0);
             let mut listing = None;
             let size = match t {
                 1 => {
-                    let b = self.take(dev, &mut c, 16)?;
+                    let b = self.take(img, &mut c, 16)?;
                     let size = u32::from(le16(&b, 8)).saturating_sub(3);
                     listing = Some((le32(&b, 0), le16(&b, 10), size));
                     u64::from(size)
                 }
                 8 => {
-                    let b = self.take(dev, &mut c, 24)?;
+                    let b = self.take(img, &mut c, 24)?;
                     let size = le32(&b, 4).saturating_sub(3);
                     listing = Some((le32(&b, 8), le16(&b, 18), size));
                     u64::from(size)
                 }
-                2 => u64::from(le32(&self.take(dev, &mut c, 16)?, 12)),
-                9 => le64(&self.take(dev, &mut c, 16)?, 8),
-                3 | 10 => {
-                    let n = le32(&self.take(dev, &mut c, 8)?, 4);
-                    if n > 65535 {
-                        return Err(bad(format!("symlink target size {n}")));
-                    }
-                    u64::from(n)
-                }
+                2 => u64::from(le32(&self.take(img, &mut c, 16)?, 12)),
+                9 => le64(&self.take(img, &mut c, 16)?, 8),
+                3 | 10 => u64::from(self.symlink_len(img, &mut c)?),
                 4..=7 | 11..=14 => 0,
                 _ => return Err(bad(format!("unknown inode type {t}"))),
             };
@@ -1365,8 +1283,27 @@ mod meta {
             })
         }
 
+        fn symlink_len(&self, img: &Image, c: &mut Cursor) -> Result<u32> {
+            let n = le32(&self.take(img, c, 8)?, 4);
+            if n > 65535 {
+                return Err(bad(format!("symlink target size {n}")));
+            }
+            Ok(n)
+        }
+
+        /// Target of the symlink inode at reference `r`.
+        pub fn symlink(&self, img: &Image, r: u64) -> Result<String> {
+            let (mut c, h) = self.header(img, r)?;
+            if !matches!(le16(&h, 0), 3 | 10) {
+                return Err(bad("not a symlink"));
+            }
+            let n = self.symlink_len(img, &mut c)?;
+            String::from_utf8(self.take(img, &mut c, n as usize)?)
+                .map_err(|e| bad(format!("symlink target is not utf-8: {e}")))
+        }
+
         /// Entries of directory inode `dir`.
-        pub fn list(&self, dev: &mut PkgDevice, dir: &Inode) -> Result<Vec<Entry>> {
+        pub fn list(&self, img: &Image, dir: &Inode) -> Result<Vec<Entry>> {
             let Some((block, off, size)) = dir.listing else {
                 return Err(bad("not a directory"));
             };
@@ -1374,7 +1311,7 @@ mod meta {
             let mut left = size as usize;
             let mut out = Vec::new();
             while left >= 12 {
-                let h = self.take(dev, &mut c, 12)?;
+                let h = self.take(img, &mut c, 12)?;
                 left -= 12;
                 let count = u64::from(le32(&h, 0)) + 1;
                 let start = u64::from(le32(&h, 4));
@@ -1383,13 +1320,13 @@ mod meta {
                     if left < 8 {
                         return Err(bad("directory listing truncated"));
                     }
-                    let e = self.take(dev, &mut c, 8)?;
+                    let e = self.take(img, &mut c, 8)?;
                     left -= 8;
                     let name_len = usize::from(le16(&e, 6)) + 1;
                     if left < name_len {
                         return Err(bad("directory entry name truncated"));
                     }
-                    let name = String::from_utf8(self.take(dev, &mut c, name_len)?)
+                    let name = String::from_utf8(self.take(img, &mut c, name_len)?)
                         .map_err(|e| bad(format!("directory name not utf-8: {e}")))?;
                     left -= name_len;
                     out.push(Entry {
@@ -1401,6 +1338,129 @@ mod meta {
                 }
             }
             Ok(out)
+        }
+
+        /// Decode the regular file inode at reference `r`.
+        pub fn file(&self, img: &Image, r: u64) -> Result<File> {
+            let (mut c, h) = self.header(img, r)?;
+            let (start, size, frag, frag_off) = match le16(&h, 0) {
+                2 => {
+                    let b = self.take(img, &mut c, 16)?;
+                    let size = u64::from(le32(&b, 12));
+                    (u64::from(le32(&b, 0)), size, le32(&b, 4), le32(&b, 8))
+                }
+                9 => {
+                    let b = self.take(img, &mut c, 40)?;
+                    (le64(&b, 0), le64(&b, 8), le32(&b, 28), le32(&b, 32))
+                }
+                _ => return Err(bad("not a regular file")),
+            };
+            let bs = u64::from(self.block_size);
+            let fragment = (frag != u32::MAX).then_some((frag, frag_off));
+            let n = if fragment.is_some() {
+                size / bs
+            } else {
+                size.div_ceil(bs)
+            };
+            // each size word is 4 bytes of the image
+            if n > MAX_BLOCKS || n > img.data_len() / 4 {
+                return Err(bad(format!("file inode with {n} blocks")));
+            }
+            let raw = self.take(img, &mut c, n as usize * 4)?;
+            let blocks: Vec<u32> = (0..n as usize).map(|i| le32(&raw, i * 4)).collect();
+            let mut offsets = Vec::with_capacity(blocks.len());
+            let mut at = start;
+            for w in &blocks {
+                offsets.push(at);
+                at = at.saturating_add(u64::from(w & 0x00ff_ffff));
+            }
+            Ok(File {
+                size,
+                blocks,
+                offsets,
+                fragment,
+            })
+        }
+
+        /// A decompressed data or fragment block, cached.
+        fn data_block(&self, img: &Image, at: u64, word: u32) -> Result<Arc<Vec<u8>>> {
+            if let Some(b) = self.data.lock_or_recover().get(at) {
+                return Ok(b);
+            }
+            let len = word & 0x00ff_ffff;
+            if len > self.block_size {
+                return Err(bad(format!("data block at {at} has size {len}")));
+            }
+            let mut raw = vec![0u8; len as usize];
+            read_exact(img, at, &mut raw)?;
+            let data = self.decompress(raw, word & UNCOMPRESSED == 0, self.block_size as usize)?;
+            Ok(self.data.lock_or_recover().insert(at, data))
+        }
+
+        /// The fragment block holding the tail of a file.
+        fn fragment(&self, img: &Image, idx: u32) -> Result<Arc<Vec<u8>>> {
+            if idx >= self.fragment_count {
+                return Err(bad(format!("fragment {idx} of {}", self.fragment_count)));
+            }
+            let mut loc = [0u8; 8];
+            let at = self
+                .fragment_table
+                .checked_add(8 * u64::from(idx / 512))
+                .ok_or_else(|| bad("fragment table overflow"))?;
+            read_exact(img, at, &mut loc)?;
+            let mut c = Cursor {
+                block: u64::from_le_bytes(loc),
+                off: (idx % 512) as usize * 16,
+            };
+            let e = self.take(img, &mut c, 16)?;
+            self.data_block(img, le64(&e, 0), le32(&e, 8))
+        }
+
+        /// Read from `f` at `offset`; short only at the end of the file.
+        pub fn read(&self, img: &Image, f: &File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let bs = u64::from(self.block_size);
+            let mut done = 0;
+            while done < buf.len() {
+                let pos = offset + done as u64;
+                if pos >= f.size {
+                    break;
+                }
+                let idx = pos / bs;
+                let (data, start) = if idx < f.blocks.len() as u64 {
+                    let i = idx as usize;
+                    let len = (f.size - idx * bs).min(bs) as usize;
+                    let word = f.blocks[i];
+                    if word & 0x00ff_ffff == 0 {
+                        // sparse: zeros
+                        let n = (len - (pos - idx * bs) as usize).min(buf.len() - done);
+                        buf[done..done + n].fill(0);
+                        done += n;
+                        continue;
+                    }
+                    let b = self.data_block(img, f.offsets[i], word)?;
+                    if b.len() < len {
+                        return Err(bad(format!("data block {i} decompressed short")));
+                    }
+                    (b, (pos - idx * bs) as usize)
+                } else {
+                    let Some((frag, off)) = f.fragment else {
+                        return Err(bad("file data past its blocks"));
+                    };
+                    let b = self.fragment(img, frag)?;
+                    let tail = f.size - f.blocks.len() as u64 * bs;
+                    if u64::from(off) + tail > b.len() as u64 {
+                        return Err(bad("fragment tail past its block"));
+                    }
+                    let start = off as usize + (pos - f.blocks.len() as u64 * bs) as usize;
+                    (b, start)
+                };
+                // the end of this block's part of the file
+                let end = (data.len() as u64).min(start as u64 + (f.size - pos)) as usize;
+                let n = (end - start).min(buf.len() - done);
+                buf[done..done + n].copy_from_slice(&data[start..start + n]);
+                done += n;
+            }
+            Ok(done)
         }
     }
 }
@@ -1424,6 +1484,11 @@ mod tests {
         let mut v = vec![
             ("/big".to_string(), content(1000, 700_000)),
             ("/mid".to_string(), content(1001, 140_000)),
+            // whole blocks only, no fragment
+            ("/exact".to_string(), content(1002, 2 << 17)),
+            // zero blocks (may be stored sparse)
+            ("/zeros".to_string(), vec![0; (3 << 17) + 5]),
+            ("/empty".to_string(), Vec::new()),
         ];
         for i in 0..40 {
             v.push((format!("/many/f{i:02}"), content(i, 100 + i * 997)));
@@ -1489,6 +1554,7 @@ mod tests {
                 let want = &c[off.min(c.len())..(off + buf.len()).min(c.len())];
                 assert_eq!(&buf[..n], want, "{path} at {off}");
             }
+            assert_eq!(p.read_at(&path, c.len() as u64 + 1, &mut buf).unwrap(), 0);
             let a = p.stat(&path).unwrap();
             let m = sq.inode_meta(&mut dev, &path).unwrap();
             assert_eq!(
@@ -1548,29 +1614,26 @@ mod tests {
     }
 
     #[test]
-    fn handle_cache_is_bounded_and_dropped_on_unload() {
+    fn caches_are_bounded_and_dropped_on_unload() {
         let (p, dir) = package("bounded");
         let o = p.opened().unwrap();
-        o.handles.lock_or_recover().cap = 3;
+        o.files.lock_or_recover().cap = 3;
+        o.meta.set_caps(2, 3);
         let all = files();
         for (path, c) in &all {
             assert_eq!(&p.read_file(path).unwrap(), c);
-            assert!(o.handles.lock_or_recover().map.len() <= 3);
+            assert!(o.files.lock_or_recover().map.len() <= 3);
+            let (m, d) = o.meta.cached();
+            assert!(m <= 2 && d <= 3, "{m} {d}");
         }
         // the most recently used are kept
         let last = o.ino_of_path(&all[all.len() - 1].0).unwrap();
-        assert!(o.handles.lock_or_recover().map.contains_key(&last));
-        // touching one makes it survive the next insertions
-        let keep = o.ino_of_path(&all[all.len() - 3].0).unwrap();
-        p.read_file(&all[all.len() - 3].0).unwrap();
-        p.read_file(&all[0].0).unwrap();
-        p.read_file(&all[1].0).unwrap();
-        assert!(o.handles.lock_or_recover().map.contains_key(&keep));
-        assert!(!o.handles.lock_or_recover().map.contains_key(&last));
+        assert!(o.files.lock_or_recover().map.contains_key(&last));
         // unloading drops them even while someone holds the package open
         let future = SystemTime::now() + Duration::from_secs(60);
         assert!(p.unload_if_idle(future));
-        assert!(o.handles.lock_or_recover().map.is_empty());
+        assert!(o.files.lock_or_recover().map.is_empty());
+        assert_eq!(o.meta.cached(), (0, 0));
         assert!(!p.is_open());
         // and reading again reopens
         assert_eq!(p.read_file(&all[0].0).unwrap(), all[0].1);
@@ -1579,9 +1642,35 @@ mod tests {
     }
 
     #[test]
+    fn lru_evicts_the_least_recently_used() {
+        let mut l: Lru<u32, u32> = Lru::new(3);
+        for k in 0..3 {
+            l.insert(k, k * 10);
+        }
+        // touching 0 makes 1 the oldest
+        assert_eq!(l.get(0).as_deref(), Some(&0));
+        l.insert(3, 30);
+        assert!(l.get(1).is_none());
+        assert_eq!(l.map.len(), 3);
+        // inserting an existing key keeps the first value
+        assert_eq!(*l.insert(3, 99), 30);
+        // a value in use survives eviction for its user
+        let v = l.get(2).unwrap();
+        l.insert(4, 40);
+        l.insert(5, 50);
+        l.insert(6, 60);
+        assert!(l.get(2).is_none());
+        assert_eq!(*v, 20);
+        l.clear();
+        assert!(l.map.is_empty());
+    }
+
+    #[test]
     fn concurrent_reads_return_the_right_bytes() {
         let (p, dir) = package("concurrent");
-        p.opened().unwrap().handles.lock_or_recover().cap = 5;
+        let o = p.opened().unwrap();
+        o.files.lock_or_recover().cap = 5;
+        o.meta.set_caps(3, 2);
         let all = files();
         std::thread::scope(|s| {
             for t in 0..8usize {
@@ -1600,7 +1689,7 @@ mod tests {
                             (x % all.len() as u64) as usize
                         };
                         let (path, c) = &all[i];
-                        let off = (x >> 8) as usize % c.len();
+                        let off = (x >> 8) as usize % c.len().max(1);
                         let len = ((x >> 40) as usize % buf.len()) + 1;
                         let ino = p.opened().unwrap().ino_of_path(path).unwrap();
                         let n = p.node_read(ino, off as u64, &mut buf[..len]).unwrap();
