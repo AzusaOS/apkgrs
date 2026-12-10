@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/AzusaOS/apkgrs/compare/v0.0.5...v0.0.6) - 2026-12-10
+
+### Other
+
+- clean the package cache by default (30 days unused)
+- Background download of recent packages; no download loop on corrupt blocks
+- Unload idle packages from memory, by default in the daemon
+
 ### Added
 
 - Idle packages are unloaded from memory: `Db::unload_idle(max_idle)`
