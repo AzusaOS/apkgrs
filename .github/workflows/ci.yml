@@ -45,18 +45,23 @@ jobs:
       - run: cargo check --all-targets --features bin,tools
 
   aarch64:
-    name: Cross-check aarch64 (raw syscall arm)
+    name: Static libc-free build (fullrust, aarch64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Build with the fullrust toolchain
+        uses: KarpelesLab/fullrust@master
         with:
-          targets: aarch64-unknown-linux-gnu
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64
-      - run: cargo clippy --target aarch64-unknown-linux-gnu --features bin,tools -- -D warnings
+          image: ghcr.io/karpeleslab/fullrust:latest
+          target: aarch64-unknown-linux-fullrust
+          args: --release --features bin,tools
+      - name: Check the binaries are static
+        run: |
+          for b in apkg apkg-index apkg-convert; do
+            f=target/aarch64-unknown-linux-fullrust/release/$b
+            file "$f"
+            file "$f" | grep -q 'ARM aarch64.*statically linked' || { echo "::error::$b is not a static aarch64 binary"; exit 1; }
+          done
 
   fullrust:
     name: Static libc-free build (fullrust) + VM tests

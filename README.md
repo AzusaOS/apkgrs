@@ -25,9 +25,9 @@ first-party [`rsurl`](https://crates.io/crates/rsurl) (HTTP/TLS),
 [`compcol`](https://crates.io/crates/compcol) for decompression) and, with the
 `fuse` or `tools` feature, [`oscall`](https://crates.io/crates/oscall) (system
 calls without libc). The FUSE server talks to `/dev/fuse` directly, without
-libfuse. Release binaries are built for the libc-free
-`x86_64-unknown-linux-fullrust` target, so they run on any Linux kernel with
-nothing else installed.
+libfuse. Release binaries (x86_64 and aarch64) are built for the libc-free
+`x86_64-unknown-linux-fullrust` and `aarch64-unknown-linux-fullrust`
+targets, so they run on any Linux kernel with nothing else installed.
 
 ## Using the daemon
 
@@ -191,9 +191,11 @@ verifies each block itself, so it would stay safe even over plain HTTP.
 ## Building
 
 ```console
-$ cargo build --release --features bin,tools    # glibc/musl build, all binaries
+$ cargo build --release --features bin,tools    # host build, for development
 $ docker run --rm -v "$PWD":/src ghcr.io/karpeleslab/fullrust:latest \
       build --release --features bin,tools       # static libc-free build
+$ docker run --rm -v "$PWD":/src -e CARGO_BUILD_TARGET=aarch64-unknown-linux-fullrust \
+      ghcr.io/karpeleslab/fullrust:latest build --release --features bin,tools
 ```
 
 Minimum Rust version: 1.95 (edition 2024).

@@ -1,8 +1,8 @@
 name: Release binaries
 
-# Attaches the `apkg` daemon binaries to a GitHub Release. release-plz
-# creates the release and dispatches this workflow (see release-plz.yml);
-# it can also be run by hand to retry an upload without re-tagging.
+# Attaches the `apkg` binaries to a GitHub Release. release-plz creates the
+# release and dispatches this workflow (see release-plz.yml); it can also be
+# run by hand to retry an upload without re-tagging.
 
 on:
   workflow_dispatch:
@@ -20,12 +20,22 @@ env:
   TAG: ${{ inputs.tag }}
 
 jobs:
-  # The primary artifact: a fully static, libc-free x86_64 binary built with
-  # the fullrust toolchain. Runs on any Linux kernel with nothing else
-  # installed, which is what AzusaOS boots with.
+  # Fully static, libc-free binaries built with the fullrust toolchain, for
+  # every architecture AzusaOS runs on: they run on any Linux kernel with
+  # nothing else installed. There are no glibc builds.
   fullrust:
-    name: build linux-x86_64-static (fullrust)
+    name: build linux-${{ matrix.arch }} (fullrust)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-fullrust
+            goarch: amd64
+          - arch: aarch64
+            target: aarch64-unknown-linux-fullrust
+            goarch: arm64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,66 +52,20 @@ jobs:
       - name: Record the build date tag
         run: TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD > date_tag.txt
 
-      - name: Build static libc-free binary (fullrust)
+      - name: Build static libc-free binaries (fullrust)
         uses: KarpelesLab/fullrust@master
         with:
           image: ghcr.io/karpeleslab/fullrust:latest
+          target: ${{ matrix.target }}
           args: --release --features bin,tools
 
-      - name: Pack and upload
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check the binaries are static
         run: |
-          mkdir staging
           for b in apkg apkg-index apkg-convert; do
-            cp target/x86_64-unknown-linux-fullrust/release/$b staging/
+            f=target/${{ matrix.target }}/release/$b
+            file "$f"
+            file "$f" | grep -q 'statically linked' || { echo "::error::$b is not static"; exit 1; }
           done
-          cp README.md LICENSE staging/
-          asset="apkg-${TAG}-linux-x86_64-static.tar.gz"
-          tar -C staging -czf "${asset}" .
-          bzip2 -9 -c staging/apkg > "apkg_linux_amd64.bz2"
-          gh release upload "${TAG}" "${asset}" "apkg_linux_amd64.bz2" --clobber
-
-  # glibc builds, for distributions and for arm64.
-  gnu:
-    name: build ${{ matrix.target }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            asset_suffix: linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            asset_suffix: linux-aarch64
-            apt_packages: gcc-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/tags/${{ inputs.tag }}
-
-      - name: Install cross compiler
-        if: matrix.apt_packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt_packages }}
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Record the build date tag
-        run: TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S HEAD > date_tag.txt
-
-      - name: Build
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
-        run: cargo build --release --features bin,tools --target ${{ matrix.target }}
 
       - name: Pack and upload
         env:
@@ -112,6 +76,9 @@ jobs:
             cp target/${{ matrix.target }}/release/$b staging/
           done
           cp README.md LICENSE staging/
-          asset="apkg-${TAG}-${{ matrix.asset_suffix }}.tar.gz"
+          asset="apkg-${TAG}-linux-${{ matrix.arch }}.tar.gz"
           tar -C staging -czf "${asset}" .
-          gh release upload "${TAG}" "${asset}" --clobber
+          # the daemon alone, named like the Go release files
+          bz2="apkg_linux_${{ matrix.goarch }}.bz2"
+          bzip2 -9 -c staging/apkg > "${bz2}"
+          gh release upload "${TAG}" "${asset}" "${bz2}" --clobber
