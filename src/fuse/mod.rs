@@ -48,10 +48,17 @@ const ENODEV: i32 = 19;
 const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 
-/// Largest read/write payload we negotiate.
-const MAX_IO: u32 = 128 * 1024;
-/// Request buffer: payload plus generous room for headers.
-const BUF_SIZE: usize = MAX_IO as usize + 64 * 1024;
+/// Largest read payload we negotiate (`max_read`, and `max_pages` for the
+/// kernel's maximum of 256 pages): fewer requests for sequential reads.
+const MAX_IO: u32 = 1024 * 1024;
+/// Largest read answered in full (far above what any kernel asks).
+const READ_CAP: u32 = 64 * 1024 * 1024;
+/// Largest write payload we negotiate. The filesystem is read-only, but
+/// the kernel wants request buffers of at least this plus headers.
+const MAX_WRITE: u32 = 128 * 1024;
+/// Request buffer: requests carry no read data (only replies do), so
+/// `max_write` plus generous room for headers.
+const BUF_SIZE: usize = MAX_WRITE as usize + 64 * 1024;
 /// Entry and attribute cache timeout of names in the database root and of
 /// `ld.so.cache`, seconds: a name may resolve to another package after a
 /// database update.
@@ -63,6 +70,9 @@ const ROOT_NEGATIVE_TTL: u64 = 1;
 /// names alike), and of attributes that never change for an inode,
 /// seconds. Package contents are immutable for the life of an inode.
 const PKG_TTL: u64 = 3600;
+/// Background requests (readahead, async reads) the kernel may queue.
+const MAX_BACKGROUND: u16 = 64;
+const CONGESTION_THRESHOLD: u16 = 48;
 
 /// Mount options.
 #[derive(Debug, Clone)]
@@ -288,6 +298,11 @@ pub struct Server {
     db: Db,
     mount: Arc<Mount>,
     minor: AtomicU32,
+    /// The kernel takes `ENOSYS` to OPEN / OPENDIR as "nothing to open":
+    /// it then stops sending OPEN/RELEASE (OPENDIR/RELEASEDIR) and keeps
+    /// its page cache (and directory cache) across opens.
+    no_open: AtomicBool,
+    no_opendir: AtomicBool,
     initialized: AtomicBool,
     /// Held (shared) by a worker from before it reads a request until the
     /// request is answered; taken exclusively before handing the
@@ -366,6 +381,8 @@ impl Server {
             db,
             mount: Arc::new(mount),
             minor: AtomicU32::new(0),
+            no_open: AtomicBool::new(false),
+            no_opendir: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             gate: RwLock::new(()),
             stopping: AtomicBool::new(false),
@@ -440,7 +457,12 @@ impl Server {
     /// handshake (INIT) already happened, so requests are served at once.
     fn new_inherited(db: Db, mount: Mount, minor: Option<u32>) -> Arc<Server> {
         let s = Self::new(db, mount);
-        s.minor.store(minor.unwrap_or(28), Ordering::Release);
+        let minor = minor.unwrap_or(28);
+        s.minor.store(minor, Ordering::Release);
+        // The INIT flags are not handed over, but a kernel speaking 7.29
+        // (Linux 5.1) supports zero-message opens and opendirs.
+        s.no_open.store(minor >= 29, Ordering::Release);
+        s.no_opendir.store(minor >= 29, Ordering::Release);
         s.initialized.store(true, Ordering::Release);
         s
     }
@@ -596,6 +618,15 @@ impl Server {
                     });
             if let Some(reply) = reply {
                 self.send(&reply);
+                if h.opcode == abi::READ {
+                    // keep the larger buffer for the next READ
+                    let old = READ_BUF.take();
+                    READ_BUF.set(if reply.capacity() >= old.capacity() {
+                        reply
+                    } else {
+                        old
+                    });
+                }
             }
             if h.opcode == abi::DESTROY {
                 return;
@@ -655,9 +686,9 @@ impl Server {
             abi::OPENDIR => self.opendir(h),
             abi::READDIR => self.readdir(h, body, false),
             abi::READDIRPLUS => self.readdir(h, body, true),
-            abi::RELEASE | abi::RELEASEDIR | abi::FLUSH | abi::FSYNC | abi::FSYNCDIR => {
-                Self::ok(h, &[])
-            }
+            abi::RELEASE | abi::RELEASEDIR | abi::FSYNC | abi::FSYNCDIR => Self::ok(h, &[]),
+            // nothing to flush: the kernel stops sending FLUSH on close
+            abi::FLUSH => Self::err(h, ENOSYS),
             abi::STATFS => self.statfs(h),
             abi::ACCESS => self.access(h, body),
             abi::SETATTR
@@ -711,12 +742,20 @@ impl Server {
             | abi::PARALLEL_DIROPS
             | abi::MAX_PAGES
             | abi::CACHE_SYMLINKS;
+        // Read-only and immutable: opening needs no round trip. The mount is
+        // read-only (the kernel refuses opens for writing) and only regular
+        // files reach OPEN; permissions are checked as before (by nobody:
+        // no `default_permissions`, and OPEN never checked them).
+        self.no_open
+            .store(flags & abi::NO_OPEN_SUPPORT != 0, Ordering::Release);
+        self.no_opendir
+            .store(flags & abi::NO_OPENDIR_SUPPORT != 0, Ordering::Release);
         out.u32(abi::KERNEL_VERSION)
             .u32(minor)
             .u32(readahead)
             .u32(flags & want);
-        out.u16(16).u16(12); // max_background, congestion_threshold
-        out.u32(MAX_IO); // max_write
+        out.u16(MAX_BACKGROUND).u16(CONGESTION_THRESHOLD);
+        out.u32(MAX_WRITE); // max_write
         out.u32(1); // time_gran
         out.u16((MAX_IO / 4096) as u16).u16(0); // max_pages, map_alignment
         out.0.resize(64, 0);
@@ -874,6 +913,10 @@ impl Server {
 
     fn open(&self, h: &InHeader, body: &[u8]) -> Option<Vec<u8>> {
         const O_ACCMODE: u32 = 3;
+        if self.no_open.load(Ordering::Acquire) {
+            // zero-message opens from now on, with FOPEN_KEEP_CACHE
+            return Self::err(h, ENOSYS);
+        }
         if u32_at(body, 0).unwrap_or(0) & O_ACCMODE != 0 {
             return Self::err(h, EROFS);
         }
@@ -899,7 +942,10 @@ impl Server {
         let (Some(off), Some(size)) = (u64_at(body, 8), u32_at(body, 16)) else {
             return Self::err(h, EINVAL);
         };
-        let size = size.min(MAX_IO) as usize;
+        // Answer the full size even above MAX_IO: a mount taken over from
+        // another process may have negotiated larger reads, and a short
+        // read means end of file to the kernel.
+        let size = size.min(READ_CAP) as usize;
         match self.db.node(h.nodeid) {
             Ok(Node::LdsoCache) => {
                 let d = self.db.ldso_cache();
@@ -908,9 +954,17 @@ impl Server {
                 Self::ok(h, &d[start..end])
             }
             Ok(Node::InPackage(p, local)) => {
-                let mut buf = vec![0u8; size];
-                match p.node_read(local, off, &mut buf) {
-                    Ok(n) => Self::ok(h, &buf[..n]),
+                // read straight into the reply, after its header, reusing
+                // this worker's previous reply buffer
+                const H: usize = abi::OUT_HEADER_LEN;
+                let mut msg = READ_BUF.take();
+                msg.resize(H + size, 0);
+                match p.node_read(local, off, &mut msg[H..]) {
+                    Ok(n) => {
+                        msg.truncate(H + n);
+                        abi::set_header(&mut msg, h.unique, 0);
+                        Some(msg)
+                    }
                     Err(e) => Self::err(h, Self::errno(&e)),
                 }
             }
@@ -920,6 +974,11 @@ impl Server {
     }
 
     fn opendir(&self, h: &InHeader) -> Option<Vec<u8>> {
+        if self.no_opendir.load(Ordering::Acquire) {
+            // zero-message opendirs from now on, with FOPEN_KEEP_CACHE and
+            // FOPEN_CACHE_DIR; listing the root still fails in READDIR
+            return Self::err(h, ENOSYS);
+        }
         match self.db.node(h.nodeid) {
             // the package root cannot be listed
             Ok(Node::Root) => Self::err(h, EPERM),
@@ -1028,6 +1087,8 @@ impl Server {
 thread_local! {
     /// Set in worker threads (see the notify hook).
     static IN_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This worker's last READ reply, reused for the next one.
+    static READ_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 fn p_ino(p: &crate::package::Package, local: u32) -> u64 {

@@ -52,9 +52,13 @@ pub const ASYNC_READ: u32 = 1 << 0;
 pub const BIG_WRITES: u32 = 1 << 5;
 pub const DO_READDIRPLUS: u32 = 1 << 13;
 pub const READDIRPLUS_AUTO: u32 = 1 << 14;
+/// The kernel accepts `ENOSYS` to OPEN as "no open needed" (zero-message opens).
+pub const NO_OPEN_SUPPORT: u32 = 1 << 17;
 pub const PARALLEL_DIROPS: u32 = 1 << 18;
 pub const MAX_PAGES: u32 = 1 << 22;
 pub const CACHE_SYMLINKS: u32 = 1 << 23;
+/// The kernel accepts `ENOSYS` to OPENDIR as "no opendir needed".
+pub const NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 
 // open reply flags
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
@@ -194,6 +198,15 @@ pub fn dirent_size(namelen: usize) -> usize {
 /// Size of a `fuse_direntplus` record for `namelen`.
 pub fn direntplus_size(namelen: usize) -> usize {
     128 + dirent_size(namelen)
+}
+
+/// Fill in the reply header at the start of `msg` (whose first
+/// [`OUT_HEADER_LEN`] bytes are reserved for it).
+pub fn set_header(msg: &mut [u8], unique: u64, error: i32) {
+    let len = msg.len() as u32;
+    msg[0..4].copy_from_slice(&len.to_ne_bytes());
+    msg[4..8].copy_from_slice(&error.to_ne_bytes());
+    msg[8..16].copy_from_slice(&unique.to_ne_bytes());
 }
 
 /// Frame a reply.
