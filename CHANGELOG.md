@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- readlink of a directory or a regular file inside a package answers
+  EINVAL again (EIO since the new package reader).
 - A worker no longer hangs forever (with every reader of `ld.so.cache`)
   when reading `ld.so.cache` notices changed unsigned images.
 

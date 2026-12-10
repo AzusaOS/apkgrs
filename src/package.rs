@@ -1295,7 +1295,7 @@ mod meta {
         pub fn symlink(&self, img: &Image, r: u64) -> Result<String> {
             let (mut c, h) = self.header(img, r)?;
             if !matches!(le16(&h, 0), 3 | 10) {
-                return Err(bad("not a symlink"));
+                return Err(Error::Invalid("not a symlink".into()));
             }
             let n = self.symlink_len(img, &mut c)?;
             String::from_utf8(self.take(img, &mut c, n as usize)?)
@@ -1353,7 +1353,7 @@ mod meta {
                     let b = self.take(img, &mut c, 40)?;
                     (le64(&b, 0), le64(&b, 8), le32(&b, 28), le32(&b, 32))
                 }
-                _ => return Err(bad("not a regular file")),
+                _ => return Err(Error::Invalid("not a regular file".into())),
             };
             let bs = u64::from(self.block_size);
             let fragment = (frag != u32::MAX).then_some((frag, frag_off));
@@ -1535,6 +1535,21 @@ mod tests {
             Arc::new(Net::new(None, true)),
         );
         (p, dir)
+    }
+
+    #[test]
+    fn wrong_kind_is_einval() {
+        let (p, dir) = package("kind");
+        // readlink(2) of a directory or a file, read of a directory: EINVAL
+        for path in ["/many", "/big", "/"] {
+            assert_eq!(p.read_link(path).unwrap_err().errno(), 22, "{path}");
+        }
+        let mut buf = [0u8; 16];
+        assert_eq!(p.read_at("/many", 0, &mut buf).unwrap_err().errno(), 22);
+        let many = p.stat("/many").unwrap().ino;
+        assert_eq!(p.node_readlink(many).unwrap_err().errno(), 22);
+        assert_eq!(p.read_link("/many/link").unwrap(), "f01");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
