@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Unsigned images' own `/.ld.so.cache` is merged into `ld.so.cache`, after
+  the signed packages' (an unsigned library wins), and the cache is rebuilt
+  when images come and go: a bootstrapped `libpython` is found by the
+  loader. The Go daemon left unsigned libraries out.
+- The control socket's status shows the daemon's version and build date
+  (`Daemon: apkg 0.0.9 (20261210…)`), to see which machines run what.
+
 ## [0.0.8](https://github.com/AzusaOS/apkgrs/compare/v0.0.7...v0.0.8) - 2026-12-10
 
 ### Other
@@ -23,12 +32,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match, prefixes end at a `.`, images rebuilt in place are picked up, they
   keep their inodes across a graceful restart, and the database opens
   without network when only unsigned images are needed.
-- Unsigned images' own `/.ld.so.cache` is merged into `ld.so.cache`, after
-  the signed packages' (an unsigned library wins), and the cache is rebuilt
-  when images come and go: a bootstrapped `libpython` is found by the
-  loader. The Go daemon left unsigned libraries out.
-- The control socket's status shows the daemon's version and build date
-  (`Daemon: apkg 0.0.8 (20261210…)`), to see which machines run what.
 
 ### Fixed
 
