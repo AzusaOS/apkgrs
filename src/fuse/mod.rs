@@ -52,8 +52,17 @@ const EAGAIN: i32 = 11;
 const MAX_IO: u32 = 128 * 1024;
 /// Request buffer: payload plus generous room for headers.
 const BUF_SIZE: usize = MAX_IO as usize + 64 * 1024;
-/// Entry and attribute cache timeout, seconds.
-const TTL: u64 = 30;
+/// Entry and attribute cache timeout of names in the database root and of
+/// `ld.so.cache`, seconds: a name may resolve to another package after a
+/// database update.
+const ROOT_TTL: u64 = 30;
+/// Cache timeout of a name missing from the database root, seconds: it may
+/// appear with a database update or a new unsigned image.
+const ROOT_NEGATIVE_TTL: u64 = 1;
+/// Entry and attribute cache timeout inside packages (found or missing
+/// names alike), and of attributes that never change for an inode,
+/// seconds. Package contents are immutable for the life of an inode.
+const PKG_TTL: u64 = 3600;
 
 /// Mount options.
 #[derive(Debug, Clone)]
@@ -768,6 +777,17 @@ impl Server {
         })
     }
 
+    /// How long the kernel may cache the attributes of `node`.
+    fn attr_ttl(node: &Node) -> u64 {
+        match node {
+            // changes with database updates and unsigned images (the
+            // kernel is also told when it is rebuilt)
+            Node::LdsoCache => ROOT_TTL,
+            // a package link inode always points to the same package
+            Node::Root | Node::PackageLink(_) | Node::InPackage(..) => PKG_TTL,
+        }
+    }
+
     fn errno(e: &Error) -> i32 {
         match e.errno() {
             0 => EIO,
@@ -780,20 +800,45 @@ impl Server {
         let Ok(name) = std::str::from_utf8(name) else {
             return Self::err(h, ENOENT);
         };
-        let res = match self.db.node(h.nodeid) {
-            Ok(Node::Root) => self.db.lookup(name).map(|l| Db::lookup_ino(&l)),
-            Ok(Node::InPackage(p, local)) => p.node_lookup(local, name).map(|a| p_ino(&p, a.ino)),
+        // A missing name is answered as a negative entry (node 0) with a
+        // timeout, which the kernel caches, unlike ENOENT: the dynamic
+        // loader probes many missing paths.
+        let (res, entry_ttl, negative_ttl) = match self.db.node(h.nodeid) {
+            Ok(Node::Root) => (
+                self.db.lookup(name).map(|l| Db::lookup_ino(&l)),
+                ROOT_TTL,
+                ROOT_NEGATIVE_TTL,
+            ),
+            Ok(Node::InPackage(p, local)) => {
+                let r = p.node_lookup(local, name).map(|a| p_ino(&p, a.ino));
+                // cache the miss only if the directory could be listed, not
+                // when the package failed to open
+                let neg = match &r {
+                    Err(e) if Self::errno(e) == ENOENT && p.node_readdir(local).is_ok() => PKG_TTL,
+                    _ => 0,
+                };
+                (r, PKG_TTL, neg)
+            }
             Ok(_) => return Self::err(h, ENOTDIR),
-            Err(e) => Err(e),
+            Err(e) => (Err(e), 0, 0),
         };
         let ino = match res {
             Ok(i) => i,
+            Err(e) if negative_ttl > 0 && Self::errno(&e) == ENOENT => {
+                let mut out = Out::new();
+                out.entry(0, &FileAttr::default(), negative_ttl, 0);
+                return Self::ok(h, &out.0);
+            }
             Err(e) => return Self::err(h, Self::errno(&e)),
         };
-        match self.db.node(ino).and_then(|n| self.node_attr(ino, &n)) {
-            Ok(a) => {
+        match self
+            .db
+            .node(ino)
+            .and_then(|n| Ok((self.node_attr(ino, &n)?, Self::attr_ttl(&n))))
+        {
+            Ok((a, attr_ttl)) => {
                 let mut out = Out::new();
-                out.entry(ino, &a, TTL, TTL);
+                out.entry(ino, &a, entry_ttl, attr_ttl);
                 Self::ok(h, &out.0)
             }
             Err(e) => Self::err(h, Self::errno(&e)),
@@ -804,11 +849,11 @@ impl Server {
         match self
             .db
             .node(h.nodeid)
-            .and_then(|n| self.node_attr(h.nodeid, &n))
+            .and_then(|n| Ok((self.node_attr(h.nodeid, &n)?, Self::attr_ttl(&n))))
         {
-            Ok(a) => {
+            Ok((a, ttl)) => {
                 let mut out = Out::new();
-                out.u64(TTL).u32(0).u32(0).attr(&a);
+                out.u64(ttl).u32(0).u32(0).attr(&a);
                 Self::ok(h, &out.0)
             }
             Err(e) => Self::err(h, Self::errno(&e)),
@@ -940,7 +985,7 @@ impl Server {
                         Ok(a) => a,
                         Err(e) => return Self::err(h, Self::errno(&e)),
                     };
-                    out.entry(ino, &a, TTL, TTL);
+                    out.entry(ino, &a, PKG_TTL, PKG_TTL);
                 }
             }
             out.dirent(if idx == 1 { 1 } else { ino }, idx as u64 + 1, typ, name);
