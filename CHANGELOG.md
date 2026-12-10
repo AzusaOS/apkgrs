@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filling) downloads or verifies a block of the same package; concurrent
   readers of one missing block download it once. Reopening a cached package
   writes nothing.
+- Package contents are read by inode reference, with shared caches of
+  decompressed blocks and no per-package lock: a stat of a fresh entry
+  went from ~250 µs to under 1 µs, small-file reads are ~20× faster, and
+  reads of one package scale with threads.
 
 ## [0.0.8](https://github.com/AzusaOS/apkgrs/compare/v0.0.7...v0.0.8) - 2026-12-10
 
