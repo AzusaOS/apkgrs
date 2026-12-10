@@ -4,6 +4,7 @@
 //! metadata; the database merges them into one cache served at
 //! `/pkg/<db>/ld.so.cache`.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
@@ -143,12 +144,12 @@ pub fn libcmp(p1: &str, p2: &str) -> Ordering {
 
 /// Sort entries the way ldconfig does (descending by [`libcmp`]), which the
 /// dynamic loader's binary search relies on.
-pub fn sort(entries: &mut [Entry]) {
-    entries.sort_by(|x, y| libcmp(&y.key, &x.key));
+pub fn sort<E: Borrow<Entry>>(entries: &mut [E]) {
+    entries.sort_by(|x, y| libcmp(&y.borrow().key, &x.borrow().key));
 }
 
 /// Serialize entries (already sorted) in host byte order.
-pub fn build(entries: &[Entry]) -> Vec<u8> {
+pub fn build<E: Borrow<Entry>>(entries: &[E]) -> Vec<u8> {
     let table_off = HEADER_LEN + ENTRY_LEN * entries.len();
     let mut table = Vec::new();
     let mut out = Vec::with_capacity(table_off);
@@ -157,6 +158,7 @@ pub fn build(entries: &[Entry]) -> Vec<u8> {
     out.extend_from_slice(&(entries.len() as u32).to_ne_bytes());
     let mut ents = Vec::with_capacity(ENTRY_LEN * entries.len());
     for e in entries {
+        let e = e.borrow();
         let kpos = (table_off + table.len()) as u32;
         table.extend_from_slice(e.key.as_bytes());
         table.push(0);

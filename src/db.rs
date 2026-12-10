@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -193,7 +194,14 @@ const UNSIGNED_RESCAN: Duration = Duration::from_secs(1);
 pub struct SubDb {
     archos: ArchOs,
     store: RwLock<Store>,
-    ldso: RwLock<Arc<Vec<u8>>>,
+    /// The merged ld.so.cache, built on first use (most library users never
+    /// read it) and dropped when what it is built from changes.
+    ldso: RwLock<Option<Arc<Vec<u8>>>>,
+    /// Bumped whenever `ldso` is dropped: a build that raced with a change
+    /// is not kept.
+    ldso_gen: std::sync::atomic::AtomicU64,
+    /// One build at a time.
+    ldso_build: Mutex<()>,
     update_lock: Mutex<()>,
 }
 
@@ -285,7 +293,9 @@ impl Db {
         let sub = Arc::new(SubDb {
             archos: ao,
             store: RwLock::new(Store::load(self.store_path(ao))),
-            ldso: RwLock::new(Arc::new(Vec::new())),
+            ldso: RwLock::new(None),
+            ldso_gen: Default::default(),
+            ldso_build: Mutex::new(()),
             update_lock: Mutex::new(()),
         });
         if sub.version().is_empty() {
@@ -302,8 +312,6 @@ impl Db {
                     r?;
                 }
             }
-        } else {
-            self.build_ldso(&sub);
         }
         self.shared.subs.write_or_recover().insert(ao, sub.clone());
         Ok(sub)
@@ -475,51 +483,72 @@ impl Db {
             self.name(),
             ao
         );
-        self.build_ldso(sub);
+        self.ldso_changed(sub);
         Ok(true)
     }
 
-    fn build_ldso(&self, sub: &SubDb) {
-        let data = {
-            let store = sub.store.read_or_recover();
-            // one entry per (soname, flags); entries are visited in target
-            // path order and the last one wins
-            let mut uniq: BTreeMap<(String, i32), ldcache::Entry> = BTreeMap::new();
-            for e in store.ldso_entries() {
-                uniq.insert((e.key.clone(), e.flags), e.clone());
-            }
-            // unsigned images override: their libraries come last
-            {
-                let st = self.shared.unsigned.lock_or_recover();
-                if let Some(m) = st.by_archos.get(&sub.archos) {
-                    for img in m.values() {
-                        for e in &img.ldso {
-                            uniq.insert((e.key.clone(), e.flags), e.clone());
-                        }
-                    }
-                }
-            }
-            let mut entries: Vec<ldcache::Entry> = uniq.into_values().collect();
-            ldcache::sort(&mut entries);
-            crate::log!(
-                "apkgdb: built ld.so.cache containing {} libs",
-                entries.len()
-            );
-            ldcache::build(&entries)
-        };
-        *sub.ldso.write_or_recover() = Arc::new(data.clone());
-        if sub.archos == self.shared.cfg.archos
+    /// What `sub`'s ld.so.cache is built from changed: drop it (it is
+    /// built again on next use), and tell the kernel to forget its copy.
+    fn ldso_changed(&self, sub: &SubDb) {
+        sub.ldso_gen.fetch_add(1, Ordering::AcqRel);
+        let was = sub.ldso.write_or_recover().take();
+        if was.is_some()
+            && sub.archos == self.shared.cfg.archos
             && let Some(n) = self.shared.notify.read_or_recover().as_ref()
         {
-            n(LDSO_INO, 0, &data);
+            n(LDSO_INO, 0, &[]);
         }
+    }
+
+    fn build_ldso(&self, sub: &SubDb) -> Vec<u8> {
+        let store = sub.store.read_or_recover();
+        let unsigned = self.shared.unsigned.lock_or_recover();
+        // one entry per (soname, flags); entries are visited in target path
+        // order and the last one wins (collecting into a map keeps the last
+        // of equal keys); unsigned images override: their libraries come
+        // last
+        let uniq: BTreeMap<(&str, i32), &ldcache::Entry> = store
+            .ldso_entries()
+            .chain(
+                unsigned
+                    .by_archos
+                    .get(&sub.archos)
+                    .into_iter()
+                    .flat_map(|m| m.values().flat_map(|img| &img.ldso)),
+            )
+            .map(|e| ((e.key.as_str(), e.flags), e))
+            .collect();
+        let mut entries: Vec<&ldcache::Entry> = uniq.into_values().collect();
+        ldcache::sort(&mut entries);
+        crate::log!(
+            "apkgdb: built ld.so.cache containing {} libs",
+            entries.len()
+        );
+        ldcache::build(&entries)
     }
 
     /// The merged `ld.so.cache` of the primary database.
     pub fn ldso_cache(&self) -> Arc<Vec<u8>> {
         // unsigned images added or removed change it
         self.scan_unsigned();
-        self.primary().ldso.read_or_recover().clone()
+        let sub = self.primary();
+        loop {
+            if let Some(d) = sub.ldso.read_or_recover().as_ref() {
+                return d.clone();
+            }
+            let _build = sub.ldso_build.lock_or_recover();
+            if let Some(d) = sub.ldso.read_or_recover().as_ref() {
+                return d.clone();
+            }
+            let generation = sub.ldso_gen.load(Ordering::Acquire);
+            let data = Arc::new(self.build_ldso(&sub));
+            let mut slot = sub.ldso.write_or_recover();
+            if sub.ldso_gen.load(Ordering::Acquire) == generation {
+                *slot = Some(data.clone());
+                return data;
+            }
+            // changed while building: build again
+        }
     }
 
     /// All package names of the primary database, in natural order.
@@ -686,7 +715,7 @@ impl Db {
                 .get(&self.shared.cfg.archos)
                 .cloned();
             if let Some(sub) = primary {
-                self.build_ldso(&sub);
+                self.ldso_changed(&sub);
             }
         }
     }

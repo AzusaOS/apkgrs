@@ -1,15 +1,30 @@
 //! Local persistent index of a package database (replaces the Go
 //! implementation's bolt database).
 //!
-//! File layout:
+//! File layout (format 3):
 //!
 //! ```text
-//! "APKGRSDB" | u32 format (1) | varblob version
-//! u32 record count | records (APDB record encoding)
-//! u32 ldso count   | ldso entries (i32 flags, u32 os_version, u64 hwcap, varblob key, varblob value)
-//! u32 pin count    | pins (APDB pin encoding)                         [format 2+]
-//! sha256 of everything above
+//! head:
+//!   "APKGRSDB" | u32 format (3) | u64 head length | varblob version
+//!   u32 record count | records: u8 0, hash, u64 size, u32 inodes,
+//!       varblob name, path, header, signature,
+//!       u64 metadata offset (from the end of the head's checksum),
+//!       u32 metadata length, metadata sha256
+//!   u32 ldso count, u64 ldso offset (as metadata offsets), u64 ldso
+//!       length, ldso sha256
+//!   u32 pin count    | pins (APDB pin encoding)
+//! sha256 of the head
+//! ldso entries (i32 flags, u32 os_version, u64 hwcap, varblob key, varblob value)
+//! metadata of every package
 //! ```
+//!
+//! Opening reads and checks the head only: the ld.so.cache entries and the
+//! metadata, most of the file, are read on demand and checked against
+//! their own sha256.
+//!
+//! Formats 1 and 2 (still read, never written) have the records in APDB
+//! record encoding (metadata inline), the pins only from format 2, and one
+//! sha256 of the whole file at its end.
 //!
 //! The file is rewritten atomically (temp file + rename) on every update.
 //! Metadata JSON is not kept in memory: records remember where it lives in
@@ -17,8 +32,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apdb::{PackageRecord, Pin};
@@ -27,10 +43,12 @@ use crate::error::{Error, Result};
 use crate::json::Value;
 use crate::ldcache;
 use crate::remote::pio::PFile;
-use crate::sig::{self, Cursor};
+use crate::sig::{self, Cursor, SIGNATURE_SIZE};
 
 const MAGIC: &[u8; 8] = b"APKGRSDB";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
+/// Magic, format and head length of a format 3+ index.
+const PREAMBLE: usize = 8 + 4 + 8;
 
 /// In-memory view of a stored package (metadata stays on disk).
 #[derive(Debug, Clone)]
@@ -44,6 +62,9 @@ pub struct StoredPackage {
     pub sig: Vec<u8>,
     meta_off: u64,
     meta_len: u32,
+    /// sha256 of the metadata (format 3+; older indexes had one checksum
+    /// over everything, metadata included).
+    meta_sum: Option<[u8; 32]>,
 }
 
 /// An open index file, read by offset.
@@ -72,6 +93,8 @@ pub struct Store {
     /// read from it by offset, and another process may rename a new index
     /// over `file` at any time. The handle keeps reading the loaded one.
     handle: Option<Handle>,
+    /// Format of the loaded file.
+    format: u32,
     /// Version stamp (`YYYYMMDDhhmmss`) of the last applied database; empty
     /// when nothing was ever downloaded.
     pub version: String,
@@ -79,10 +102,31 @@ pub struct Store {
     /// collated name → index in `packages`
     by_name: BTreeMap<Vec<u8>, usize>,
     by_hash: HashMap<[u8; 32], usize>,
-    /// target path → ld.so.cache entry
-    ldso: BTreeMap<String, ldcache::Entry>,
+    /// Where the ld.so.cache entries are: they are decoded on first use,
+    /// most users of the library never need them.
+    ldso_src: LdsoSrc,
+    /// target path → ld.so.cache entry (or why they could not be read)
+    ldso: OnceLock<std::result::Result<BTreeMap<String, ldcache::Entry>, String>>,
     /// (channel, prefix) → version
     pins: BTreeMap<(String, String), String>,
+}
+
+/// The encoded ld.so.cache entries of an index.
+#[derive(Debug, Default)]
+enum LdsoSrc {
+    /// None (a new index).
+    #[default]
+    Empty,
+    /// `count` entries in these bytes (format 1 and 2: inside the
+    /// checksummed body).
+    Inline(u32, Vec<u8>),
+    /// `count` entries at `off`, `len` bytes, with their sha256.
+    File {
+        count: u32,
+        off: u64,
+        len: u64,
+        sum: [u8; 32],
+    },
 }
 
 /// How a database update affects the stored pins.
@@ -94,19 +138,34 @@ pub enum PinUpdate {
     Replace(Vec<Pin>),
 }
 
-fn rd_ldso(c: &mut Cursor<'_>) -> Result<ldcache::Entry> {
+/// Decode one ld.so.cache entry; `decode`: false only skips it.
+fn rd_ldso(c: &mut Cursor<'_>, decode: bool) -> Result<Option<ldcache::Entry>> {
     let flags = c.u32_be()? as i32;
     let os_version = c.u32_be()?;
     let hwcap = c.u64_be()?;
-    let key = String::from_utf8_lossy(c.varblob(4096)?).into_owned();
-    let value = String::from_utf8_lossy(c.varblob(4096)?).into_owned();
-    Ok(ldcache::Entry {
+    let key = c.varblob(4096)?;
+    let value = c.varblob(4096)?;
+    Ok(decode.then(|| ldcache::Entry {
         flags,
-        key,
-        value,
+        key: String::from_utf8_lossy(key).into_owned(),
+        value: String::from_utf8_lossy(value).into_owned(),
         os_version,
         hwcap,
-    })
+    }))
+}
+
+/// Whether a new index could be written next to `file` (probed with a
+/// temporary file): an index in a read-only cache is used as it is.
+fn writable(file: &Path) -> bool {
+    let mut probe = file.as_os_str().to_owned();
+    probe.push(format!(".{}.probe", std::process::id()));
+    let ok = File::create(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+fn utf8(b: &[u8]) -> Result<String> {
+    String::from_utf8(b.to_vec()).map_err(|_| Error::Format("non utf-8 package name".into()))
 }
 
 impl Store {
@@ -122,6 +181,16 @@ impl Store {
     /// damaged (it will simply be downloaded again).
     pub fn load(file: PathBuf) -> Store {
         match Self::try_load(&file) {
+            Ok(mut s) if s.format < FORMAT && !s.version.is_empty() && writable(&file) => {
+                // written by an older version: convert it once, so that
+                // later opens only read the head
+                let version = s.version.clone();
+                if let Err(e) = s.merge_and_save(&version, Vec::new(), PinUpdate::Merge(Vec::new()))
+                {
+                    crate::log!("apkgdb: could not convert index {}: {e}", file.display());
+                }
+                s
+            }
             Ok(s) => s,
             Err(e) => {
                 if !e.is_not_found() {
@@ -134,49 +203,160 @@ impl Store {
 
     fn try_load(file: &Path) -> Result<Store> {
         let mut handle = File::open(file)?;
-        let mut data = Vec::new();
-        handle.read_to_end(&mut data)?;
-        if data.len() < MAGIC.len() + 32 || &data[..8] != MAGIC {
+        let mut pre = [0u8; PREAMBLE];
+        let n = PFile::new(handle.try_clone()?).read_at(&mut pre, 0)?;
+        if n < 12 || &pre[..8] != MAGIC {
             return Err(Error::Format("bad index magic".into()));
         }
+        let format = u32::from_be_bytes(pre[8..12].try_into().unwrap());
+        let (data, meta_base) = match format {
+            1 | 2 => {
+                // one checksum over everything
+                let mut data = Vec::new();
+                handle.seek(std::io::SeekFrom::Start(0))?;
+                handle.read_to_end(&mut data)?;
+                (data, None)
+            }
+            FORMAT if n == PREAMBLE => {
+                // the head only: the metadata after it is read on demand
+                let head = u64::from_be_bytes(pre[12..].try_into().unwrap());
+                let len = handle.metadata()?.len();
+                if head < PREAMBLE as u64 || head.saturating_add(32) > len {
+                    return Err(Error::Format("bad index head length".into()));
+                }
+                let mut data = vec![0u8; head as usize + 32];
+                if PFile::new(handle.try_clone()?).read_at(&mut data, 0)? != data.len() {
+                    return Err(Error::Format("index truncated".into()));
+                }
+                (data, Some(head + 32))
+            }
+            _ => return Err(Error::Format("unsupported index format".into())),
+        };
+        if data.len() < 12 + 32 {
+            return Err(Error::Format("index truncated".into()));
+        }
         let (body, sum) = data.split_at(data.len() - 32);
-        if sig::sha256(body) != sum {
+        // The checksum is computed on another core while this one decodes:
+        // nothing decoded is used unless it matches.
+        let (parsed, hash) = std::thread::scope(|s| {
+            let hasher = (body.len() > 1 << 20)
+                .then(|| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(s, || sig::sha256(body))
+                        .ok()
+                })
+                .flatten();
+            let parsed = Self::parse(file, handle, format, body, meta_base);
+            let hash = match hasher.map(|h| h.join()) {
+                Some(Ok(h)) => h,
+                _ => sig::sha256(body),
+            };
+            (parsed, hash)
+        });
+        if hash != sum {
             return Err(Error::Integrity("index checksum mismatch".into()));
         }
-        let mut c = Cursor::new(&body[8..]);
-        let format = c.u32_be()?;
-        if !(1..=FORMAT).contains(&format) {
-            return Err(Error::Format("unsupported index format".into()));
+        parsed
+    }
+
+    /// Decode the checksummed `body` of an index of `format`, whose
+    /// ld.so.cache entries and metadata (format 3+) start at `base`.
+    fn parse(
+        file: &Path,
+        handle: File,
+        format: u32,
+        body: &[u8],
+        meta_base: Option<u64>,
+    ) -> Result<Store> {
+        let mut c = Cursor::new(&body[12..]);
+        if meta_base.is_some() {
+            c.u64_be()?;
         }
+        // offsets in the file of what the cursor reads
+        let at = |c: &Cursor<'_>| 12 + c.position() as u64;
         let version = String::from_utf8_lossy(c.varblob(64)?).into_owned();
         let mut st = Store {
             file: file.to_path_buf(),
             handle: Some(Handle(PFile::new(handle))),
+            format,
             version,
             ..Default::default()
         };
         let count = c.u32_be()?;
+        // (a damaged count fails at the end of the data, not here)
+        let n = (count as usize).min(c.remaining() / 64);
+        st.packages.reserve(n);
+        st.by_hash.reserve(n);
         for _ in 0..count {
-            let r = PackageRecord::read(&mut c)?;
-            // meta is the last field of the record: it ends at the cursor
-            let meta_off = (8 + c.position() - r.meta.len()) as u64;
-            st.insert(StoredPackage {
-                hash: r.hash,
-                size: r.size,
-                inodes: r.inodes,
-                name: r.name,
-                path: r.path,
-                header: r.header,
-                sig: r.sig,
-                meta_off,
-                meta_len: r.meta.len() as u32,
-            });
+            let p = match meta_base {
+                Some(base) => {
+                    if c.u8()? != 0 {
+                        return Err(Error::Format("bad index record".into()));
+                    }
+                    let hash = c.take(32)?.try_into().unwrap();
+                    let size = c.u64_be()?;
+                    let inodes = c.u32_be()?;
+                    let name = utf8(c.varblob(256)?)?;
+                    let path = utf8(c.varblob(256)?)?;
+                    let header = c.varblob(256)?.to_vec();
+                    let sig = c.varblob(SIGNATURE_SIZE as u64)?.to_vec();
+                    let meta_off = base
+                        .checked_add(c.u64_be()?)
+                        .ok_or_else(|| Error::Format("bad metadata offset".into()))?;
+                    StoredPackage {
+                        hash,
+                        size,
+                        inodes,
+                        name,
+                        path,
+                        header,
+                        sig,
+                        meta_off,
+                        meta_len: c.u32_be()?,
+                        meta_sum: Some(c.take(32)?.try_into().unwrap()),
+                    }
+                }
+                None => {
+                    let r = PackageRecord::read(&mut c)?;
+                    // meta is the last field of the record: it ends at the cursor
+                    StoredPackage {
+                        hash: r.hash,
+                        size: r.size,
+                        inodes: r.inodes,
+                        name: r.name,
+                        path: r.path,
+                        header: r.header,
+                        sig: r.sig,
+                        meta_off: at(&c) - r.meta.len() as u64,
+                        meta_len: r.meta.len() as u32,
+                        meta_sum: None,
+                    }
+                }
+            };
+            st.insert(p);
         }
-        let n = c.u32_be()?;
-        for _ in 0..n {
-            let e = rd_ldso(&mut c)?;
-            st.ldso.insert(e.value.clone(), e);
-        }
+        // the ld.so.cache entries are decoded on first use
+        let count = c.u32_be()?;
+        st.ldso_src = match meta_base {
+            Some(base) => {
+                let off = base
+                    .checked_add(c.u64_be()?)
+                    .ok_or_else(|| Error::Format("bad ld.so.cache offset".into()))?;
+                LdsoSrc::File {
+                    count,
+                    off,
+                    len: c.u64_be()?,
+                    sum: c.take(32)?.try_into().unwrap(),
+                }
+            }
+            None => {
+                let from = c.position();
+                for _ in 0..count {
+                    rd_ldso(&mut c, false)?;
+                }
+                LdsoSrc::Inline(count, body[12 + from..12 + c.position()].to_vec())
+            }
+        };
         if format >= 2 {
             let n = c.u32_be()?;
             for _ in 0..n {
@@ -253,12 +433,64 @@ impl Store {
             let f = self.handle.as_ref().ok_or(Error::NotFound)?;
             f.read_exact_at(&mut buf, p.meta_off)?;
         }
+        if p.meta_sum.is_some_and(|sum| sig::sha256(&buf) != sum) {
+            return Err(Error::Integrity(format!(
+                "{}: metadata checksum mismatch in {}",
+                p.name,
+                self.file.display()
+            )));
+        }
         Ok(buf)
+    }
+
+    /// target path → ld.so.cache entry, read and decoded on first use.
+    fn ldso(&self) -> &std::result::Result<BTreeMap<String, ldcache::Entry>, String> {
+        self.ldso.get_or_init(|| {
+            let read;
+            let (count, raw) = match &self.ldso_src {
+                LdsoSrc::Empty => return Ok(BTreeMap::new()),
+                LdsoSrc::Inline(count, raw) => (*count, &raw[..]),
+                LdsoSrc::File {
+                    count,
+                    off,
+                    len,
+                    sum,
+                } => {
+                    let f = self.handle.as_ref().ok_or("index not open")?;
+                    let mut buf = vec![0u8; usize::try_from(*len).map_err(|e| e.to_string())?];
+                    f.read_exact_at(&mut buf, *off).map_err(|e| e.to_string())?;
+                    if sig::sha256(&buf) != *sum {
+                        return Err(format!(
+                            "ld.so.cache entries checksum mismatch in {}",
+                            self.file.display()
+                        ));
+                    }
+                    read = buf;
+                    (*count, &read[..])
+                }
+            };
+            let mut c = Cursor::new(raw);
+            let mut map = BTreeMap::new();
+            for _ in 0..count {
+                let e = rd_ldso(&mut c, true)
+                    .map_err(|e| e.to_string())?
+                    .expect("decoded");
+                map.insert(e.value.clone(), e);
+            }
+            Ok(map)
+        })
     }
 
     /// ld.so.cache entries collected from every library package.
     pub fn ldso_entries(&self) -> impl Iterator<Item = &ldcache::Entry> {
-        self.ldso.values()
+        let map = match self.ldso() {
+            Ok(m) => Some(m),
+            Err(e) => {
+                crate::log!("apkgdb: {e}");
+                None
+            }
+        };
+        map.into_iter().flat_map(|m| m.values())
     }
 
     /// Every package record (metadata included), in name collation order.
@@ -266,11 +498,7 @@ impl Store {
         let mut out = Vec::with_capacity(self.by_name.len());
         for &i in self.by_name.values() {
             let p = &self.packages[i];
-            let mut meta = vec![0u8; p.meta_len as usize];
-            if !meta.is_empty() {
-                let f = self.handle.as_ref().ok_or(Error::NotFound)?;
-                f.read_exact_at(&mut meta, p.meta_off)?;
-            }
+            let meta = self.read_meta(p)?;
             out.push(PackageRecord {
                 hash: p.hash,
                 size: p.size,
@@ -310,14 +538,33 @@ impl Store {
         pins: PinUpdate,
     ) -> Result<usize> {
         // Load every existing metadata blob before the file is replaced.
-        let mut all = self.records()?;
+        let mut all = match self.records() {
+            Ok(all) => all,
+            Err(e @ Error::Integrity(_)) => {
+                // a damaged index: start over, the next update downloads
+                // the whole database
+                crate::log!("apkgdb: dropping damaged index: {e}");
+                let _ = fs::remove_file(&self.file);
+                *self = Store::empty(self.file.clone());
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
 
         let mut name_pos: HashMap<Vec<u8>, usize> = all
             .iter()
             .enumerate()
             .map(|(i, r)| (collated_version(&r.name), i))
             .collect();
-        let mut ldso = self.ldso.clone();
+        let mut ldso = match self.ldso().clone() {
+            Ok(m) => m,
+            Err(e) => {
+                crate::log!("apkgdb: dropping damaged index: {e}");
+                let _ = fs::remove_file(&self.file);
+                *self = Store::empty(self.file.clone());
+                return Err(Error::Integrity(e));
+            }
+        };
         let mut known: std::collections::HashSet<[u8; 32]> = self.by_hash.keys().copied().collect();
         let mut added = 0;
         for r in records {
@@ -369,23 +616,42 @@ impl Store {
             }
         }
 
-        // serialize
-        let mut out = Vec::with_capacity(1 << 20);
+        let mut ld = Vec::new();
+        for e in ldso.values() {
+            ld.extend_from_slice(&(e.flags as u32).to_be_bytes());
+            ld.extend_from_slice(&e.os_version.to_be_bytes());
+            ld.extend_from_slice(&e.hwcap.to_be_bytes());
+            sig::put_varblob(&mut ld, e.key.as_bytes());
+            sig::put_varblob(&mut ld, e.value.as_bytes());
+        }
+        // serialize: the head, its checksum, then the metadata
+        let mut out = Vec::with_capacity(4 << 20);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT.to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes()); // head length, below
         sig::put_varblob(&mut out, version.as_bytes());
         out.extend_from_slice(&(all.len() as u32).to_be_bytes());
+        let mut meta_off = ld.len() as u64;
         for r in &all {
-            r.write(&mut out);
+            out.push(0);
+            out.extend_from_slice(&r.hash);
+            out.extend_from_slice(&r.size.to_be_bytes());
+            out.extend_from_slice(&r.inodes.to_be_bytes());
+            sig::put_varblob(&mut out, r.name.as_bytes());
+            sig::put_varblob(&mut out, r.path.as_bytes());
+            sig::put_varblob(&mut out, &r.header);
+            sig::put_varblob(&mut out, &r.sig);
+            out.extend_from_slice(&meta_off.to_be_bytes());
+            out.extend_from_slice(&(r.meta.len() as u32).to_be_bytes());
+            out.extend_from_slice(&sig::sha256(&r.meta));
+            meta_off += r.meta.len() as u64;
         }
+        // the ld.so.cache entries come first after the head, then the
+        // metadata
         out.extend_from_slice(&(ldso.len() as u32).to_be_bytes());
-        for e in ldso.values() {
-            out.extend_from_slice(&(e.flags as u32).to_be_bytes());
-            out.extend_from_slice(&e.os_version.to_be_bytes());
-            out.extend_from_slice(&e.hwcap.to_be_bytes());
-            sig::put_varblob(&mut out, e.key.as_bytes());
-            sig::put_varblob(&mut out, e.value.as_bytes());
-        }
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&(ld.len() as u64).to_be_bytes());
+        out.extend_from_slice(&sig::sha256(&ld));
         out.extend_from_slice(&(pin_map.len() as u32).to_be_bytes());
         for ((channel, prefix), version) in pin_map {
             Pin {
@@ -395,8 +661,15 @@ impl Store {
             }
             .write(&mut out);
         }
+        let head = out.len() as u64;
+        out[12..PREAMBLE].copy_from_slice(&head.to_be_bytes());
         let sum = sig::sha256(&out);
         out.extend_from_slice(&sum);
+        out.reserve(meta_off as usize);
+        out.extend_from_slice(&ld);
+        for r in &all {
+            out.extend_from_slice(&r.meta);
+        }
 
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
@@ -513,6 +786,136 @@ mod tests {
         s.merge_and_save("20200103000000", vec![], PinUpdate::Replace(vec![]))
             .unwrap();
         assert_eq!(s.pins().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn lib(key: &str, value: &str) -> ldcache::Entry {
+        ldcache::Entry {
+            flags: 0x303,
+            key: key.into(),
+            value: value.into(),
+            os_version: 0,
+            hwcap: 0,
+        }
+    }
+
+    /// An index as versions before format 3 wrote it.
+    fn write_v2(file: &Path, recs: &[PackageRecord], libs: &[ldcache::Entry], pins: &[Pin]) {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&2u32.to_be_bytes());
+        sig::put_varblob(&mut out, b"20200101000000");
+        out.extend_from_slice(&(recs.len() as u32).to_be_bytes());
+        for r in recs {
+            r.write(&mut out);
+        }
+        out.extend_from_slice(&(libs.len() as u32).to_be_bytes());
+        for e in libs {
+            out.extend_from_slice(&(e.flags as u32).to_be_bytes());
+            out.extend_from_slice(&e.os_version.to_be_bytes());
+            out.extend_from_slice(&e.hwcap.to_be_bytes());
+            sig::put_varblob(&mut out, e.key.as_bytes());
+            sig::put_varblob(&mut out, e.value.as_bytes());
+        }
+        out.extend_from_slice(&(pins.len() as u32).to_be_bytes());
+        for p in pins {
+            p.write(&mut out);
+        }
+        let sum = sig::sha256(&out);
+        out.extend_from_slice(&sum);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, out).unwrap();
+    }
+
+    fn check_contents(s: &Store) {
+        assert_eq!(s.version, "20200101000000");
+        assert_eq!(s.len(), 2);
+        let p = s.get("c.d.libs.2.linux.amd64").unwrap();
+        assert_eq!(p.path, "x/c.d.libs.2.linux.amd64.apkg");
+        assert_eq!(p.header, [1, 2, 3]);
+        assert_eq!(
+            s.read_meta(p).unwrap(),
+            b"{\"full_name\":\"c.d.libs.2.linux.amd64\"}"
+        );
+        assert_eq!(s.pin("stable", "a.b.core"), Some("1.9"));
+        let libs: Vec<_> = s.ldso_entries().map(|e| e.key.as_str()).collect();
+        assert_eq!(libs, ["liba.so", "libz.so.1"]);
+    }
+
+    /// A format 2 index of two packages, two libraries and a pin.
+    fn v2_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("apkg-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("main.linux.amd64.apkgdb");
+        write_v2(
+            &file,
+            &[
+                rec("a.b.core.1.9.linux.amd64", 1),
+                rec("c.d.libs.2.linux.amd64", 2),
+            ],
+            &[
+                lib("liba.so", "/pkg/main/a/liba.so"),
+                lib("libz.so.1", "/pkg/main/z/libz.so.1"),
+            ],
+            &[pin("stable", "a.b.core", "1.9")],
+        );
+        (dir, file)
+    }
+
+    #[test]
+    fn an_older_index_is_read_then_converted() {
+        let (dir, file) = v2_fixture("v2");
+        let s = Store::load(file.clone());
+        check_contents(&s);
+        // converted on load: format 3, same contents
+        let data = fs::read(&file).unwrap();
+        assert_eq!(data[8..12], FORMAT.to_be_bytes());
+        let s = Store::load(file.clone());
+        assert_eq!(s.format, FORMAT);
+        check_contents(&s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damage_is_found_in_each_section() {
+        let (dir, file) = v2_fixture("damage");
+        drop(Store::load(file.clone()));
+        let good = fs::read(&file).unwrap();
+        let head = u64::from_be_bytes(good[12..20].try_into().unwrap()) as usize;
+        let damaged = |at: usize| {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            fs::write(&file, &bad).unwrap();
+            Store::load(file.clone())
+        };
+        // the head (or its checksum): not used at all
+        for at in [9, 14, 30, head / 2, head + 31] {
+            assert_eq!(damaged(at).len(), 0, "byte {at}");
+        }
+        // the ld.so.cache entries: none served, and the next update starts
+        // over from an empty index
+        let mut s = damaged(head + 32 + 3);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.ldso_entries().count(), 0);
+        assert!(matches!(
+            s.merge_and_save("20200102000000", vec![], PinUpdate::Merge(vec![])),
+            Err(Error::Integrity(_))
+        ));
+        assert!(s.version.is_empty() && !file.exists());
+        // the last package's metadata: that package's only
+        let mut s = damaged(good.len() - 2);
+        let a = s.get("a.b.core.1.9.linux.amd64").unwrap();
+        let c = s.get("c.d.libs.2.linux.amd64").unwrap();
+        assert!(s.read_meta(a).is_ok());
+        assert!(matches!(s.read_meta(c), Err(Error::Integrity(_))));
+        assert!(matches!(
+            s.merge_and_save("20200102000000", vec![], PinUpdate::Merge(vec![])),
+            Err(Error::Integrity(_))
+        ));
+        assert!(s.version.is_empty() && !file.exists());
+        // intact again
+        fs::write(&file, &good).unwrap();
+        check_contents(&Store::load(file));
         let _ = fs::remove_dir_all(&dir);
     }
 
