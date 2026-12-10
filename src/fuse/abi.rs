@@ -57,8 +57,6 @@ pub const NO_OPEN_SUPPORT: u32 = 1 << 17;
 pub const PARALLEL_DIROPS: u32 = 1 << 18;
 pub const MAX_PAGES: u32 = 1 << 22;
 pub const CACHE_SYMLINKS: u32 = 1 << 23;
-/// The kernel accepts `ENOSYS` to OPENDIR as "no opendir needed".
-pub const NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 
 // open reply flags
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;

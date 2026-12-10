@@ -141,7 +141,10 @@ PID=$(apkg_pid 0)
 kill -KILL "$PID"; wait "$PID" 2>/dev/null
 check "sigkill: FUSE mount left dead" sh -c "! stat $RO > /dev/null 2>&1"
 apkg -no_self_update -no_ctrl -data $DATA -base /pkg >> $LOG 2>&1 &
-check "sigkill: restart over the dead mounts serves again" wait_for 120 sha256sum -c -s /test/expected.sha256
+# the kernel may still answer from its caches over the dead mount: wait for
+# the new daemon's mount before reading
+check "sigkill: restart over the dead mounts serves again" wait_for 120 sh -c "
+    [ \$(grep -c 'filesystem mounted' $LOG) -ge 2 ] && sha256sum -c -s /test/expected.sha256"
 check "sigkill: dead mounts detached, not stacked" sh -c "
     grep -E ' ($M|$RO) ' /proc/mounts; tail -8 $LOG
     [ \$(grep -c ' $M ' /proc/mounts) -eq 1 ] && [ \$(grep -c ' $M overlay' /proc/mounts) -eq 1 ] &&

@@ -298,11 +298,11 @@ pub struct Server {
     db: Db,
     mount: Arc<Mount>,
     minor: AtomicU32,
-    /// The kernel takes `ENOSYS` to OPEN / OPENDIR as "nothing to open":
-    /// it then stops sending OPEN/RELEASE (OPENDIR/RELEASEDIR) and keeps
-    /// its page cache (and directory cache) across opens.
+    /// The kernel takes `ENOSYS` to OPEN as "nothing to open": it then
+    /// stops sending OPEN/RELEASE and keeps its page cache across opens.
+    /// OPENDIR is still answered: it is what refuses listing the root
+    /// (a refused READDIR is ignored by some `ls`).
     no_open: AtomicBool,
-    no_opendir: AtomicBool,
     initialized: AtomicBool,
     /// Held (shared) by a worker from before it reads a request until the
     /// request is answered; taken exclusively before handing the
@@ -382,7 +382,6 @@ impl Server {
             mount: Arc::new(mount),
             minor: AtomicU32::new(0),
             no_open: AtomicBool::new(false),
-            no_opendir: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             gate: RwLock::new(()),
             stopping: AtomicBool::new(false),
@@ -460,9 +459,8 @@ impl Server {
         let minor = minor.unwrap_or(28);
         s.minor.store(minor, Ordering::Release);
         // The INIT flags are not handed over, but a kernel speaking 7.29
-        // (Linux 5.1) supports zero-message opens and opendirs.
+        // (Linux 5.1) supports zero-message opens.
         s.no_open.store(minor >= 29, Ordering::Release);
-        s.no_opendir.store(minor >= 29, Ordering::Release);
         s.initialized.store(true, Ordering::Release);
         s
     }
@@ -748,8 +746,6 @@ impl Server {
         // no `default_permissions`, and OPEN never checked them).
         self.no_open
             .store(flags & abi::NO_OPEN_SUPPORT != 0, Ordering::Release);
-        self.no_opendir
-            .store(flags & abi::NO_OPENDIR_SUPPORT != 0, Ordering::Release);
         out.u32(abi::KERNEL_VERSION)
             .u32(minor)
             .u32(readahead)
@@ -974,11 +970,6 @@ impl Server {
     }
 
     fn opendir(&self, h: &InHeader) -> Option<Vec<u8>> {
-        if self.no_opendir.load(Ordering::Acquire) {
-            // zero-message opendirs from now on, with FOPEN_KEEP_CACHE and
-            // FOPEN_CACHE_DIR; listing the root still fails in READDIR
-            return Self::err(h, ENOSYS);
-        }
         match self.db.node(h.nodeid) {
             // the package root cannot be listed
             Ok(Node::Root) => Self::err(h, EPERM),

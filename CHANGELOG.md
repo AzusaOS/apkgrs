@@ -26,9 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decompressed blocks and no per-package lock: a stat of a fresh entry
   went from ~250 µs to under 1 µs, small-file reads are ~20× faster, and
   reads of one package scale with threads.
-- Fewer FUSE round trips: no OPEN/FLUSH/RELEASE (nor OPENDIR/RELEASEDIR)
-  per open, package contents and missing names cached by the kernel
-  (repeated Python starts went from ~300 requests each to almost none),
+- Fewer FUSE round trips: no OPEN/FLUSH/RELEASE per open, package
+  contents and missing names cached by the kernel (repeated Python starts went from ~300 requests each to almost none),
   reads up to 1 MiB.
 
 ### Fixed
