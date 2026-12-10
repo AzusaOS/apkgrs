@@ -16,6 +16,9 @@ use oscall::fs::linux::MountFlags;
 use oscall::process::unix::{Limit, Resource};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
+/// Cached package files unused this long are deleted (hourly, and on
+/// SIGHUP); a package's file is touched each time it is opened.
+const DEFAULT_CACHE_AGE: Duration = Duration::from_secs(30 * 86400);
 /// Packages unused this long are unloaded from memory (files are kept).
 const UNLOAD_IDLE: Duration = Duration::from_secs(600);
 /// How often idle packages are looked for.
@@ -64,7 +67,7 @@ fn usage() -> ! {
            -no_ctrl          do not open the control socket\n  \
            -no_self_update   do not install newer apkg builds from azusa.apkg.core\n  \
            -cache_days <n>   hourly (and on SIGHUP), delete cached packages unused for\n  \
-                             n days, fractions allowed (default: 0, keep everything)\n  \
+                             n days, fractions allowed; 0 keeps everything (default: 30)\n  \
            -version          print version and exit",
         apkg::DEFAULT_PREFIX
     );
@@ -81,7 +84,7 @@ fn parse_args() -> Opts {
         ctrl: true,
         channel: apkg::DEFAULT_CHANNEL.into(),
         self_update: true,
-        cache_age: Duration::ZERO,
+        cache_age: DEFAULT_CACHE_AGE,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

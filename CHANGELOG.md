@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`fuse::Server::idle_time`), so used packages end up fully local and
   usable offline. Filling doesn't count as use.
 
+### Changed
+
+- The daemon cleans its package cache by default: package files not used
+  for 30 days are deleted (hourly, and on `SIGHUP`), instead of keeping
+  everything forever. A file's age counts from the last time any process
+  opened the package. `-cache_days` still overrides it (`0` keeps
+  everything).
+
 ### Fixed
 
 - A block the repository serves corrupt no longer causes repeated

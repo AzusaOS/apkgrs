@@ -50,7 +50,7 @@ Options:
 | `-channel <name>` | `stable` | release channel for version pins (`latest` ignores pins) |
 | `-no_ctrl` | | don't open the control socket |
 | `-no_self_update` | | don't install newer daemon builds from `azusa.apkg.core` |
-| `-cache_days <n>` | `0` (keep everything) | hourly, delete cached packages unused for `n` days |
+| `-cache_days <n>` | `30` | hourly, delete cached packages unused for `n` days (`0` keeps everything) |
 
 Non-root mounts need `fusermount3` (or `fusermount`). As root, if
 `<base>/.<db>-rw` exists, the package tree is mounted read-only on
@@ -145,10 +145,13 @@ db.update()?;                                        // pull a newer database
 ```
 
 Files are read in ranges (`read_at`); only the blocks touched are downloaded
-and verified, into sparse `.apkg` files under `<path>/<db>/`. That cache is
-never trimmed on its own; `db.clean_cache(max_age)` deletes the package
-files not used for `max_age` (packages open in the process are kept unless
-idle that long, and are transparently re-fetched if used again).
+and verified, into sparse `.apkg` files under `<path>/<db>/`. The library
+never trims that cache on its own (the daemon does, after 30 days unused);
+`db.clean_cache(max_age)` deletes the package files not used for `max_age`
+(packages open in the process are kept unless idle that long, and are
+transparently re-fetched if used again). `db.unload_idle(max_idle)` frees
+the memory of idle packages, and `db.fill_step(max_bytes)` downloads the
+rest of recently used ones, a step at a time.
 
 To integrate it in an application:
 
@@ -243,6 +246,12 @@ there) and `VMTEST_TIMEOUT` can be set. CI runs it after the fullrust build.
   by a marker string, so it never switches back to the Go binary.
 * `apkg-index` can set and remove pins (`-pin`, `-unpin`). The Go tools had
   no way to do it.
+* The package cache is cleaned: files unused for 30 days are deleted. The Go
+  daemon kept everything forever.
+* Idle packages are unloaded from memory after 10 minutes (their files are
+  kept), and recently used ones are filled in while idle, as smartremote did
+  for the Go daemon. A block served corrupt is not downloaded again for 10
+  minutes.
 * Not ported yet: `-load_unsigned` (loading unsigned local squashfs images).
 
 ## License
