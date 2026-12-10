@@ -64,7 +64,7 @@ new process inherits the open FUSE connection and the inode numbering, so the
 mount, open files and working directories under it survive. The self-updater
 uses this after installing a newer build. It checks `azusa.apkg.core` hourly,
 and only installs binaries built from this project with a newer build date. The control socket listens on TCP and UDP port
-100 (10000 for users). `GET /apkgdb/main` returns the status, `?action=list`
+100 (10000 for users). `GET /apkgdb/main` returns the status (database and daemon versions), `?action=list`
 lists packages, and `?sub=linux.arm64` selects another platform. A UDP
 `DISCOVER` datagram is answered with `tcp/<port>`.
 
@@ -89,7 +89,8 @@ Python. An image named `<full name>.<os>.<arch>.squashfs`, e.g.
 for its name and every prefix of it (`dev-lang.python.core` then links to
 it). Images added, rebuilt or removed are picked up within a second. If
 there is no local database and the repository can't be reached, the daemon
-still starts and serves the unsigned images. The library takes the
+still starts and serves the unsigned images. Their `/.ld.so.cache` is merged
+into `ld.so.cache`, ahead of the signed packages'. The library takes the
 directory as `Config::unsigned`.
 
 ### Release channels

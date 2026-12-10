@@ -161,8 +161,18 @@ struct Shared {
     unsigned: Mutex<UnsignedState>,
 }
 
-/// Unsigned images per platform: full name → (file key, package).
-type UnsignedMap = HashMap<ArchOs, BTreeMap<String, ([u8; 32], Arc<Package>)>>;
+/// Unsigned images per platform, by full name.
+type UnsignedMap = HashMap<ArchOs, BTreeMap<String, UnsignedImage>>;
+
+/// One unsigned image (see `Config::unsigned`).
+struct UnsignedImage {
+    /// This version of the file: path, size and mtime.
+    key: [u8; 32],
+    pkg: Arc<Package>,
+    /// The image's own `/.ld.so.cache` entries, merged into the
+    /// database's `ld.so.cache`.
+    ldso: Vec<ldcache::Entry>,
+}
 
 /// The unsigned images found in `Config::unsigned`.
 #[derive(Default)]
@@ -478,6 +488,17 @@ impl Db {
             for e in store.ldso_entries() {
                 uniq.insert((e.key.clone(), e.flags), e.clone());
             }
+            // unsigned images override: their libraries come last
+            {
+                let st = self.shared.unsigned.lock_or_recover();
+                if let Some(m) = st.by_archos.get(&sub.archos) {
+                    for img in m.values() {
+                        for e in &img.ldso {
+                            uniq.insert((e.key.clone(), e.flags), e.clone());
+                        }
+                    }
+                }
+            }
             let mut entries: Vec<ldcache::Entry> = uniq.into_values().collect();
             ldcache::sort(&mut entries);
             crate::log!(
@@ -496,6 +517,8 @@ impl Db {
 
     /// The merged `ld.so.cache` of the primary database.
     pub fn ldso_cache(&self) -> Arc<Vec<u8>> {
+        // unsigned images added or removed change it
+        self.scan_unsigned();
         self.primary().ldso.read_or_recover().clone()
     }
 
@@ -546,8 +569,8 @@ impl Db {
         let Some(pkgs) = st.by_archos.get(&ao) else {
             return Ok(None);
         };
-        if let Some((_, p)) = pkgs.get(name) {
-            let p = p.clone();
+        if let Some(img) = pkgs.get(name) {
+            let p = img.pkg.clone();
             drop(st);
             return Ok(Some(Lookup::PackageRoot(self.register(p, None))));
         }
@@ -555,7 +578,7 @@ impl Db {
             .iter()
             .filter(|(full, _)| full.strip_prefix(name).is_some_and(|r| r.starts_with('.')))
             .max_by(|a, b| collated_version(a.0).cmp(&collated_version(b.0)))
-            .map(|(_, (_, p))| p.clone());
+            .map(|(_, img)| img.pkg.clone());
         drop(st);
         Ok(best.map(|p| Lookup::PackageLink(self.register(p, None))))
     }
@@ -589,6 +612,7 @@ impl Db {
             return;
         };
         let mut found = UnsignedMap::new();
+        let mut changed = false;
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
             let Some(full) = fname.strip_suffix(".squashfs") else {
@@ -613,20 +637,20 @@ impl Db {
             let key = crate::sig::sha256(
                 format!("unsigned\0{}\0{}\0{mtime}", path.display(), m.len()).as_bytes(),
             );
-            if let Some((k, p)) = st.by_archos.get(&ao).and_then(|m| m.get(full))
-                && *k == key
+            if let Some(img) = st
+                .by_archos
+                .get_mut(&ao)
+                .and_then(|m| m.remove(full))
+                .filter(|img| img.key == key)
             {
-                found
-                    .entry(ao)
-                    .or_default()
-                    .insert(full.to_string(), (key, p.clone()));
+                found.entry(ao).or_default().insert(full.to_string(), img);
                 continue;
             }
             if st.bad.contains(&key) {
                 continue;
             }
-            let inodes = match squashfs_inodes(&path) {
-                Ok(n) => n,
+            let (inodes, ldso) = match read_unsigned(&path) {
+                Ok(r) => r,
                 Err(e) => {
                     crate::log!("apkgdb: skipping unsigned {fname}: {e}");
                     st.bad.insert(key);
@@ -646,9 +670,25 @@ impl Db {
             found
                 .entry(ao)
                 .or_default()
-                .insert(full.to_string(), (key, pkg));
+                .insert(full.to_string(), UnsignedImage { key, pkg, ldso });
+            changed = true;
         }
+        // anything left over was removed (or replaced)
+        changed |= st.by_archos.values().any(|m| !m.is_empty());
         st.by_archos = found;
+        drop(st);
+        if changed {
+            // the merged ld.so.cache includes the unsigned libraries
+            let primary = self
+                .shared
+                .subs
+                .read_or_recover()
+                .get(&self.shared.cfg.archos)
+                .cloned();
+            if let Some(sub) = primary {
+                self.build_ldso(&sub);
+            }
+        }
     }
 
     fn lookup_in(&self, sub: &SubDb, name: &str) -> Result<Lookup> {
@@ -913,8 +953,8 @@ impl Db {
                         .lock_or_recover()
                         .by_archos
                         .get(&ao)
-                        .and_then(|m| m.values().find(|(k, _)| *k == hash))
-                        .map(|(_, p)| p.clone());
+                        .and_then(|m| m.values().find(|img| img.key == hash))
+                        .map(|img| img.pkg.clone());
                     match p {
                         Some(p) => {
                             self.register(p, Some(start));
@@ -1100,11 +1140,25 @@ impl SubDb {
     }
 }
 
-/// Inode count of the squashfs image at `path` (from its superblock).
-fn squashfs_inodes(path: &Path) -> Result<u32> {
+/// Inode count of the squashfs image at `path` (from its superblock), and
+/// the entries of its `/.ld.so.cache`, if it has one.
+fn read_unsigned(path: &Path) -> Result<(u32, Vec<ldcache::Entry>)> {
+    use std::io::Read;
     let mut dev = fstool::block::FileBackend::open_read_only(path).map_err(Error::fs)?;
     let sq = fstool::fs::squashfs::Squashfs::open(&mut dev).map_err(Error::fs)?;
-    Ok(sq.superblock().inode_count)
+    let inodes = sq.superblock().inode_count;
+    let mut raw = Vec::new();
+    let ldso = match sq.open_file_reader(&mut dev, "/.ld.so.cache") {
+        Ok(mut r) => {
+            r.read_to_end(&mut raw)?;
+            ldcache::parse(&raw).unwrap_or_else(|e| {
+                crate::log!("apkgdb: {}: bad /.ld.so.cache: {e}", path.display());
+                Vec::new()
+            })
+        }
+        Err(_) => Vec::new(),
+    };
+    Ok((inodes, ldso))
 }
 
 #[cfg(test)]

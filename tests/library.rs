@@ -115,8 +115,25 @@ fn log_lines_go_to_the_handler() {
     assert!(lines.iter().all(|l| !l.ends_with('\n')));
 }
 
-/// Write a squashfs image at `path` holding `/bin/hello` = `content`.
-fn squashfs_image(path: &std::path::Path, content: &[u8]) {
+/// A glibc `ld.so.cache` (new format) with one x86-64 entry.
+fn ld_fragment(soname: &str, target: &str) -> Vec<u8> {
+    let mut v = b"glibc-ld.so.cache1.1".to_vec();
+    let strings = format!("{soname}\0{target}\0");
+    v.extend_from_slice(&1u32.to_le_bytes()); // nlibs
+    v.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    v.extend_from_slice(&[0; 4 + 4 + 12]); // flags, pad, extension, unused
+    let table = (v.len() + 24) as u32;
+    v.extend_from_slice(&0x303i32.to_le_bytes());
+    v.extend_from_slice(&table.to_le_bytes());
+    v.extend_from_slice(&(table + soname.len() as u32 + 1).to_le_bytes());
+    v.extend_from_slice(&[0; 4 + 8]); // os version, hwcap
+    v.extend_from_slice(strings.as_bytes());
+    v
+}
+
+/// Write a squashfs image at `path` holding `/bin/hello` = `content`, and
+/// `/.ld.so.cache` = `ldso` if given.
+fn squashfs_image_with(path: &std::path::Path, content: &[u8], ldso: Option<&[u8]>) {
     use fstool::fs::FileSource;
     use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
     let _ = std::fs::remove_file(path);
@@ -133,7 +150,25 @@ fn squashfs_image(path: &std::path::Path, content: &[u8]) {
     };
     sq.create_file(&mut dev, "/bin/hello", src, dir, Vec::new())
         .unwrap();
+    if let Some(l) = ldso {
+        let src = FileSource::Reader {
+            reader: Box::new(std::io::Cursor::new(l.to_vec())),
+            len: l.len() as u64,
+        };
+        sq.create_file(
+            &mut dev,
+            "/.ld.so.cache",
+            src,
+            EntryMeta::default(),
+            Vec::new(),
+        )
+        .unwrap();
+    }
     sq.flush(&mut dev).unwrap();
+}
+
+fn squashfs_image(path: &std::path::Path, content: &[u8]) {
+    squashfs_image_with(path, content, None)
 }
 
 #[test]
@@ -143,7 +178,12 @@ fn unsigned_images_are_served_offline_and_win() {
     std::fs::create_dir_all(&udir).unwrap();
     let img = |v: &str| udir.join(format!("test.hello.core.{v}.linux.amd64.squashfs"));
     squashfs_image(&img("1.0"), b"one");
-    squashfs_image(&img("1.10"), b"ten");
+    let libhello = "/pkg/main/test.hello.core.1.10.linux.amd64/lib64/libhello.so.1";
+    squashfs_image_with(
+        &img("1.10"),
+        b"ten",
+        Some(&ld_fragment("libhello.so.1", libhello)),
+    );
     std::fs::write(udir.join("not-a-package.txt"), b"x").unwrap();
     let mut cfg = Config::new("main", &dir);
     cfg.archos = apkg::ArchOs::parse("linux.amd64").unwrap();
@@ -177,6 +217,10 @@ fn unsigned_images_are_served_offline_and_win() {
         apkg::Lookup::PackageLink(_)
     ));
     assert!(db.lookup("test.hel").unwrap_err().is_not_found());
+    // its libraries are in the merged ld.so.cache
+    let has = |cache: &[u8], s: &str| cache.windows(s.len()).any(|w| w == s.as_bytes());
+    let cache = db.ldso_cache();
+    assert!(has(&cache, libhello) && has(&cache, "libhello.so.1"));
     // never deleted by cache cleanup, never filled
     db.clean_cache(std::time::Duration::ZERO).unwrap();
     assert!(img("1.10").exists() && img("1.0").exists());
@@ -187,9 +231,10 @@ fn unsigned_images_are_served_offline_and_win() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let p = db.find("test.hello.core").unwrap();
     assert_eq!(p.read_file("/bin/hello").unwrap(), b"ten, rebuilt");
-    // removed: the older one is next
+    // removed: the older one is next, and its libraries are gone
     std::fs::remove_file(img("1.10")).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(!has(&db.ldso_cache(), libhello));
     assert_eq!(
         db.find("test.hello.core").unwrap().name(),
         "test.hello.core.1.0.linux.amd64"

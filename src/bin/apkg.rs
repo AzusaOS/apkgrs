@@ -804,13 +804,14 @@ fn db_status(db: &Db, query: &str) -> (&'static str, String) {
     }
     let ao = sub.archos();
     let mut out = format!(
-        "APKGDB STATUS\n\nName: {}\nOS: {}\nArch: {}\nPrefix: {}\nVersion: {}\nChannel: {}\n",
+        "APKGDB STATUS\n\nName: {}\nOS: {}\nArch: {}\nPrefix: {}\nVersion: {}\nChannel: {}\nDaemon: apkg {} ({DATE_TAG})\n",
         db.name(),
         ao.os,
         ao.arch,
         db.config().prefix,
         sub.version(),
-        db.channel()
+        db.channel(),
+        apkg::VERSION
     );
     let subs: Vec<ArchOs> = db
         .subs()
