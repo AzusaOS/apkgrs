@@ -218,20 +218,223 @@ impl BlockDevice for PkgDevice {
     }
 }
 
+/// A directory listing with a name index.
+struct Dir {
+    list: Arc<Vec<DirEntry>>,
+    /// Positions in `list` sorted by name; `None` when `list` itself is
+    /// sorted (squashfs writers sort entries, so this is the usual case).
+    order: Option<Vec<u32>>,
+}
+
+impl Dir {
+    fn new(list: Vec<DirEntry>) -> Dir {
+        let order = if list.is_sorted_by(|a, b| a.name < b.name) {
+            None
+        } else {
+            let mut o: Vec<u32> = (0..list.len() as u32).collect();
+            o.sort_by(|&a, &b| list[a as usize].name.cmp(&list[b as usize].name));
+            Some(o)
+        };
+        Dir {
+            list: Arc::new(list),
+            order,
+        }
+    }
+
+    /// The entry called `name`, in O(log n).
+    fn find(&self, name: &str) -> Option<&DirEntry> {
+        let l = &self.list;
+        match &self.order {
+            None => l
+                .binary_search_by(|e| e.name.as_str().cmp(name))
+                .ok()
+                .map(|i| &l[i]),
+            Some(o) => o
+                .binary_search_by(|&i| l[i as usize].name.as_str().cmp(name))
+                .ok()
+                .map(|i| &l[o[i] as usize]),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Nodes {
     paths: HashMap<u32, String>,
     attrs: HashMap<u32, Attr>,
-    dirs: HashMap<u32, Arc<Vec<DirEntry>>>,
+    dirs: HashMap<u32, Arc<Dir>>,
+}
+
+/// Most idle `Squashfs` instances kept per package. One is needed per
+/// concurrent metadata operation (`Squashfs` is not `Sync`); opening one
+/// only reads the 96-byte superblock, but each lazily loads its own id
+/// table, so idle ones are kept for reuse.
+const SQ_POOL: usize = 8;
+
+/// Memory budget for the cached decompressed blocks of the open file
+/// handles of one package (each holds about one block); the number of
+/// handles is this divided by the image's block size, within
+/// `HANDLES_MIN..=HANDLES_MAX`.
+const HANDLES_BUDGET: usize = 8 << 20;
+const HANDLES_MIN: usize = 4;
+const HANDLES_MAX: usize = 128;
+
+/// `Read + Seek + Send`, to type-erase fstool's file read handle (its type
+/// lives in a private module and cannot be named).
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// A file read handle together with the device it borrows.
+///
+/// fstool's read handle borrows `&'a mut dyn BlockDevice` for its whole
+/// life, and keeps the last decompressed block and the fragment tail of
+/// its file: keeping it between reads is what saves decompressing the same
+/// data again. To keep it, it is stored with the device it borrows: the
+/// device lives in its own heap allocation, owned through a raw pointer
+/// (so no `Box` asserting uniqueness is moved while the borrow exists),
+/// is never accessed by this struct while the handle lives, and is freed
+/// in `drop` only after the handle is.
+struct OwnedHandle {
+    /// Borrows `*dev`; dropped first (see `Drop`).
+    handle: std::mem::ManuallyDrop<Box<dyn ReadSeek>>,
+    /// From `Box::into_raw`; freed in `Drop`.
+    dev: *mut PkgDevice,
+}
+
+// SAFETY: the handle is `Send`, and `dev` is a uniquely owned `PkgDevice`
+// (which is `Send`) only ever reached through the handle.
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    /// Open the regular file at `path` on its own device.
+    fn open(sq: &Squashfs, dev: PkgDevice, path: &str) -> fstool::Result<OwnedHandle> {
+        let dev = Box::into_raw(Box::new(dev));
+        // SAFETY: `dev` is a fresh, valid allocation; the only reference
+        // made to it is this one, which the handle keeps, and the
+        // allocation outlives the handle (freed in `drop`, after it).
+        let devref: &'static mut PkgDevice = unsafe { &mut *dev };
+        match sq.open_file_read_handle(devref, path) {
+            Ok(h) => Ok(OwnedHandle {
+                handle: std::mem::ManuallyDrop::new(Box::new(h)),
+                dev,
+            }),
+            Err(e) => {
+                // SAFETY: the error borrows nothing; the reference above is
+                // dead, so the allocation can be freed.
+                drop(unsafe { Box::from_raw(dev) });
+                Err(e)
+            }
+        }
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let h = &mut **self.handle;
+        h.seek(SeekFrom::Start(offset))?;
+        let mut done = 0;
+        while done < buf.len() {
+            match h.read(&mut buf[done..])? {
+                0 => break,
+                n => done += n,
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is dropped exactly once, here, before the
+        // device it borrows; then the device allocation from
+        // `Box::into_raw` is freed, with no reference to it left.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.handle);
+            drop(Box::from_raw(self.dev));
+        }
+    }
+}
+
+/// Bounded LRU of open file read handles, by local inode number. Each
+/// handle has its own lock: reads of different files run in parallel,
+/// reads of one file take turns on its cached block.
+struct Handles {
+    map: HashMap<u32, (u64, Arc<Mutex<OwnedHandle>>)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl Handles {
+    fn new(cap: usize) -> Handles {
+        Handles {
+            map: HashMap::new(),
+            tick: 0,
+            cap,
+        }
+    }
+
+    fn get(&mut self, ino: u32) -> Option<Arc<Mutex<OwnedHandle>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(&ino).map(|e| {
+            e.0 = tick;
+            e.1.clone()
+        })
+    }
+
+    /// Cache `h` for `ino` (or return the one another thread cached
+    /// meanwhile), evicting the least recently used beyond the bound.
+    fn insert(&mut self, ino: u32, h: OwnedHandle) -> Arc<Mutex<OwnedHandle>> {
+        if let Some(h) = self.get(ino) {
+            return h;
+        }
+        while self.map.len() >= self.cap {
+            let Some(old) = self.map.iter().min_by_key(|e| e.1.0).map(|e| *e.0) else {
+                break;
+            };
+            // a read in progress keeps its own reference until it is done
+            self.map.remove(&old);
+        }
+        let h = Arc::new(Mutex::new(h));
+        self.map.insert(ino, (self.tick, h.clone()));
+        h
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
 }
 
 /// An opened (downloaded header + hash table, mounted squashfs) package.
 struct Opened {
     image: Image,
-    sq: Mutex<Squashfs>,
+    /// Idle `Squashfs` instances (see [`SQ_POOL`]).
+    sq_pool: Mutex<Vec<Squashfs>>,
     /// squashfs inode number of the root directory
     root_n: u32,
     nodes: Mutex<Nodes>,
+    handles: Mutex<Handles>,
+}
+
+/// A `Squashfs` taken from [`Opened::sq_pool`], given back on drop.
+struct SqGuard<'a> {
+    o: &'a Opened,
+    sq: Option<Squashfs>,
+}
+
+impl std::ops::Deref for SqGuard<'_> {
+    type Target = Squashfs;
+    fn deref(&self) -> &Squashfs {
+        self.sq.as_ref().expect("taken until drop")
+    }
+}
+
+impl Drop for SqGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sq) = self.sq.take() {
+            let mut pool = self.o.sq_pool.lock_or_recover();
+            if pool.len() < SQ_POOL {
+                pool.push(sq);
+            }
+        }
+    }
 }
 
 enum State {
@@ -458,7 +661,11 @@ impl Package {
         if !matches!(*st, State::Open(_)) || self.last_used().is_some_and(|t| t >= cutoff) {
             return false;
         }
-        // a read in progress keeps its own reference until it is done
+        // a read in progress keeps its own reference until it is done;
+        // the cached file handles (decompressed blocks) go now regardless
+        if let State::Open(o) = &*st {
+            o.handles.lock_or_recover().clear();
+        }
         *st = State::Closed;
         true
     }
@@ -544,6 +751,9 @@ impl Package {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Evict::Absent,
             Err(e) => return Err(e.into()),
         };
+        if let State::Open(o) = &*st {
+            o.handles.lock_or_recover().clear();
+        }
         *st = State::Closed;
         Ok(res)
     }
@@ -601,11 +811,14 @@ impl Package {
         };
         let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
         let root = sq.inode_meta(&mut dev, "/").map_err(Error::fs)?;
+        let cap =
+            (HANDLES_BUDGET / sq.block_size().max(1) as usize).clamp(HANDLES_MIN, HANDLES_MAX);
         let opened = Opened {
             image,
-            sq: Mutex::new(sq),
+            sq_pool: Mutex::new(vec![sq]),
             root_n: root.inode_number,
             nodes: Mutex::new(Nodes::default()),
+            handles: Mutex::new(Handles::new(cap)),
         };
         opened
             .nodes
@@ -625,51 +838,44 @@ impl Package {
 
     // ---- path API -------------------------------------------------------
 
-    fn norm(path: &str) -> String {
-        let parts: Vec<&str> = path
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        format!("/{}", parts.join("/"))
-    }
-
     /// Attributes of the node at `path`.
     pub fn stat(&self, path: &str) -> Result<Attr> {
         let o = self.opened()?;
-        let p = Self::norm(path);
-        o.attr_of_path(&p)
+        let ino = o.ino_of_path(path)?;
+        o.node_attr(ino)
     }
 
     /// List the directory at `path` (without `.`/`..`).
     pub fn read_dir(&self, path: &str) -> Result<Vec<DirEntry>> {
         let o = self.opened()?;
-        let a = o.attr_of_path(&Self::norm(path))?;
-        o.node_readdir(a.ino).map(|v| v.as_ref().clone())
+        let ino = o.ino_of_path(path)?;
+        o.node_readdir(ino).map(|v| v.as_ref().clone())
     }
 
     /// Target of the symlink at `path`.
     pub fn read_link(&self, path: &str) -> Result<String> {
         let o = self.opened()?;
-        let mut dev = o.dev();
-        o.sq.lock_or_recover()
-            .read_symlink(&mut dev, &Self::norm(path))
-            .map_err(not_found_or)
+        let ino = o.ino_of_path(path)?;
+        o.readlink(ino)
     }
 
     /// Read from the regular file at `path`.
     pub fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let o = self.opened()?;
-        o.read_path(&Self::norm(path), offset, buf)
+        let ino = o.ino_of_path(path)?;
+        o.read(ino, offset, buf)
     }
 
     /// Read a whole regular file.
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
-        let a = self.stat(path)?;
+        let o = self.opened()?;
+        let ino = o.ino_of_path(path)?;
+        let a = o.node_attr(ino)?;
         if a.kind != FileKind::File {
             return Err(Error::Invalid(format!("{path} is not a regular file")));
         }
         let mut buf = vec![0u8; a.size as usize];
-        let n = self.read_at(path, 0, &mut buf)?;
+        let n = o.read(ino, 0, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
     }
@@ -697,20 +903,13 @@ impl Package {
     /// Symlink target of node `ino`.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn node_readlink(&self, ino: u32) -> Result<String> {
-        let o = self.opened()?;
-        let p = o.path_of(ino)?;
-        let mut dev = o.dev();
-        o.sq.lock_or_recover()
-            .read_symlink(&mut dev, &p)
-            .map_err(not_found_or)
+        self.opened()?.readlink(ino)
     }
 
     /// Read file node `ino`.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn node_read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let o = self.opened()?;
-        let p = o.path_of(ino)?;
-        o.read_path(&p, offset, buf)
+        self.opened()?.read(ino, offset, buf)
     }
 }
 
@@ -720,6 +919,19 @@ impl Opened {
             image: self.image.clone(),
             pos: 0,
         }
+    }
+
+    /// A `Squashfs` for this image, for the duration of one operation.
+    fn sq(&self) -> Result<SqGuard<'_>> {
+        let sq = self.sq_pool.lock_or_recover().pop();
+        let sq = match sq {
+            Some(sq) => sq,
+            None => Squashfs::open(&mut self.dev()).map_err(Error::fs)?,
+        };
+        Ok(SqGuard {
+            o: self,
+            sq: Some(sq),
+        })
     }
 
     fn to_local(&self, n: u32) -> u32 {
@@ -766,16 +978,28 @@ impl Opened {
             .ok_or(Error::NotFound)
     }
 
-    fn attr_of_path(&self, path: &str) -> Result<Attr> {
-        let mut dev = self.dev();
+    /// Local inode of the node at `path`, walking the cached (indexed)
+    /// directory listings. `.` and empty components are skipped; like the
+    /// squashfs path walk, `..` and symlinks are not interpreted.
+    fn ino_of_path(&self, path: &str) -> Result<u32> {
+        let mut ino = 1;
+        for part in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            ino = self.dir(ino)?.find(part).ok_or(Error::NotFound)?.ino;
+        }
+        Ok(ino)
+    }
+
+    fn node_attr(&self, ino: u32) -> Result<Attr> {
+        if let Some(a) = self.nodes.lock_or_recover().attrs.get(&ino) {
+            return Ok(a.clone());
+        }
+        let path = self.path_of(ino)?;
         let m = self
-            .sq
-            .lock_or_recover()
-            .inode_meta(&mut dev, path)
+            .sq()?
+            .inode_meta(&mut self.dev(), &path)
             .map_err(not_found_or)?;
-        let ino = self.to_local(m.inode_number);
         let a = Attr {
-            ino,
+            ino: self.to_local(m.inode_number),
             kind: FileKind::from_entry(m.kind),
             perm: m.mode,
             uid: m.uid,
@@ -783,31 +1007,23 @@ impl Opened {
             mtime: m.mtime,
             size: m.file_size,
         };
-        let mut nodes = self.nodes.lock_or_recover();
-        nodes.paths.entry(ino).or_insert_with(|| path.to_string());
-        nodes.attrs.insert(ino, a.clone());
+        self.nodes.lock_or_recover().attrs.insert(ino, a.clone());
         Ok(a)
     }
 
-    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    fn node_attr(&self, ino: u32) -> Result<Attr> {
-        if let Some(a) = self.nodes.lock_or_recover().attrs.get(&ino) {
-            return Ok(a.clone());
-        }
-        let p = self.path_of(ino)?;
-        self.attr_of_path(&p)
+    fn node_readdir(&self, ino: u32) -> Result<Arc<Vec<DirEntry>>> {
+        Ok(self.dir(ino)?.list.clone())
     }
 
-    fn node_readdir(&self, ino: u32) -> Result<Arc<Vec<DirEntry>>> {
+    /// Listing of directory node `ino`, cached with its name index.
+    fn dir(&self, ino: u32) -> Result<Arc<Dir>> {
         if let Some(d) = self.nodes.lock_or_recover().dirs.get(&ino) {
             return Ok(d.clone());
         }
         let p = self.path_of(ino)?;
-        let mut dev = self.dev();
         let raw = self
-            .sq
-            .lock_or_recover()
-            .list_path(&mut dev, &p)
+            .sq()?
+            .list_path(&mut self.dev(), &p)
             .map_err(not_found_or)?;
         let list: Vec<DirEntry> = raw
             .into_iter()
@@ -817,9 +1033,9 @@ impl Opened {
                 name: e.name,
             })
             .collect();
-        let list = Arc::new(list);
+        let dir = Arc::new(Dir::new(list));
         let mut nodes = self.nodes.lock_or_recover();
-        for e in list.iter() {
+        for e in dir.list.iter() {
             nodes.paths.entry(e.ino).or_insert_with(|| {
                 if p == "/" {
                     format!("/{}", e.name)
@@ -828,34 +1044,235 @@ impl Opened {
                 }
             });
         }
-        nodes.dirs.insert(ino, list.clone());
-        Ok(list)
+        // another thread may have listed it meanwhile: keep the first
+        Ok(nodes.dirs.entry(ino).or_insert(dir).clone())
     }
 
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     fn node_lookup(&self, parent: u32, name: &str) -> Result<Attr> {
-        let list = self.node_readdir(parent)?;
-        let e = list
-            .iter()
-            .find(|e| e.name == name)
-            .ok_or(Error::NotFound)?;
-        self.node_attr(e.ino)
+        let ino = self.dir(parent)?.find(name).ok_or(Error::NotFound)?.ino;
+        self.node_attr(ino)
     }
 
-    fn read_path(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut dev = self.dev();
-        let sq = self.sq.lock_or_recover();
-        let mut h = sq
-            .open_file_read_handle(&mut dev, path)
-            .map_err(not_found_or)?;
-        h.seek(SeekFrom::Start(offset))?;
-        let mut done = 0;
-        while done < buf.len() {
-            match h.read(&mut buf[done..])? {
-                0 => break,
-                n => done += n,
+    fn readlink(&self, ino: u32) -> Result<String> {
+        let p = self.path_of(ino)?;
+        self.sq()?
+            .read_symlink(&mut self.dev(), &p)
+            .map_err(not_found_or)
+    }
+
+    /// Read from file node `ino` through its cached read handle (opened on
+    /// first use, kept while recently used).
+    fn read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let cached = self.handles.lock_or_recover().get(ino);
+        let h = match cached {
+            Some(h) => h,
+            None => {
+                let p = self.path_of(ino)?;
+                let h = OwnedHandle::open(&*self.sq()?, self.dev(), &p).map_err(not_found_or)?;
+                self.handles.lock_or_recover().insert(ino, h)
             }
+        };
+        let n = h.lock_or_recover().read_at(offset, buf)?;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fstool::fs::FileSource;
+    use fstool::fs::squashfs::{EntryMeta, FormatOpts};
+
+    /// Content of test file `i`: `len` bytes, different for every file and
+    /// offset, compressible enough to use several compressed blocks.
+    fn content(i: usize, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|j| ((j / 7) as u8).wrapping_mul(31) ^ (i as u8).wrapping_add((j % 251) as u8))
+            .collect()
+    }
+
+    /// `(path, content)` of the files in the test image.
+    fn files() -> Vec<(String, Vec<u8>)> {
+        let mut v = vec![
+            ("/big".to_string(), content(1000, 700_000)),
+            ("/mid".to_string(), content(1001, 140_000)),
+        ];
+        for i in 0..40 {
+            v.push((format!("/many/f{i:02}"), content(i, 100 + i * 997)));
         }
-        Ok(done)
+        v
+    }
+
+    /// An unsigned package over a squashfs image built with fstool.
+    fn package(name: &str) -> (Package, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("apkg-pkg-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img.squashfs");
+        let _ = std::fs::remove_file(&path);
+        let mut dev = fstool::block::FileBackend::create(&path, 4 << 20).unwrap();
+        let mut sq = Squashfs::format(&mut dev, &FormatOpts::default()).unwrap();
+        let m = |mode, uid, mtime| EntryMeta {
+            mode,
+            uid,
+            gid: uid + 1,
+            mtime,
+        };
+        sq.create_dir(&mut dev, "/many", m(0o750, 7, 1234), Vec::new())
+            .unwrap();
+        for (i, (p, c)) in files().into_iter().enumerate() {
+            let src = FileSource::Reader {
+                reader: Box::new(std::io::Cursor::new(c.clone())),
+                len: c.len() as u64,
+            };
+            sq.create_file(&mut dev, &p, src, m(0o644, i as u32, i as u32), Vec::new())
+                .unwrap();
+        }
+        sq.create_symlink(&mut dev, "/many/link", "f01", m(0o777, 0, 5), Vec::new())
+            .unwrap();
+        sq.flush(&mut dev).unwrap();
+        drop(dev);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let p = Package::new_unsigned(
+            "test.pkg.core.1.linux.amd64".into(),
+            [0; 32],
+            path.clone(),
+            size,
+            100,
+            crate::osarch::ArchOs::parse("linux.amd64").unwrap(),
+            Arc::new(Net::new(None, true)),
+        );
+        (p, dir)
+    }
+
+    #[test]
+    fn reads_attrs_and_listings_match_the_image() {
+        let (p, dir) = package("match");
+        let mut dev = PkgDevice {
+            image: p.opened().unwrap().image.clone(),
+            pos: 0,
+        };
+        let sq = Squashfs::open(&mut dev).unwrap();
+        for (path, c) in files() {
+            assert_eq!(p.read_file(&path).unwrap(), c, "{path}");
+            // unaligned reads, crossing blocks, in both directions
+            let mut buf = vec![0u8; 70_000];
+            for off in [c.len() / 2, 3, c.len().saturating_sub(10), 131_000, 0] {
+                let n = p.read_at(&path, off as u64, &mut buf).unwrap();
+                let want = &c[off.min(c.len())..(off + buf.len()).min(c.len())];
+                assert_eq!(&buf[..n], want, "{path} at {off}");
+            }
+            let a = p.stat(&path).unwrap();
+            let m = sq.inode_meta(&mut dev, &path).unwrap();
+            assert_eq!(
+                (a.perm, a.uid, a.gid, a.mtime, a.size, a.kind),
+                (m.mode, m.uid, m.gid, m.mtime, m.file_size, FileKind::File)
+            );
+        }
+        let l = p.read_dir("/many").unwrap();
+        assert_eq!(l.len(), 41);
+        let o = p.opened().unwrap();
+        for e in &l {
+            let a = o
+                .node_lookup(o.ino_of_path("/many").unwrap(), &e.name)
+                .unwrap();
+            assert_eq!((a.ino, a.kind), (e.ino, e.kind));
+            assert_eq!(p.stat(&format!("/many/{}", e.name)).unwrap(), a);
+        }
+        assert_eq!(p.read_link("/many/link").unwrap(), "f01");
+        assert_eq!(p.stat("/many/link").unwrap().size, 3);
+        assert_eq!(p.stat("/many").unwrap().perm, 0o750);
+        assert_eq!(p.stat("/").unwrap().ino, 1);
+        assert!(p.stat("/many/nope").unwrap_err().is_not_found());
+        assert!(p.stat("/nope/f01").unwrap_err().is_not_found());
+        assert!(p.read_file("/many").is_err());
+        assert!(p.read_dir("/big").is_err());
+        drop(o);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn handle_cache_is_bounded_and_dropped_on_unload() {
+        let (p, dir) = package("bounded");
+        let o = p.opened().unwrap();
+        o.handles.lock_or_recover().cap = 3;
+        let all = files();
+        for (path, c) in &all {
+            assert_eq!(&p.read_file(path).unwrap(), c);
+            assert!(o.handles.lock_or_recover().map.len() <= 3);
+        }
+        // the most recently used are kept
+        let last = o.ino_of_path(&all[all.len() - 1].0).unwrap();
+        assert!(o.handles.lock_or_recover().map.contains_key(&last));
+        // touching one makes it survive the next insertions
+        let keep = o.ino_of_path(&all[all.len() - 3].0).unwrap();
+        p.read_file(&all[all.len() - 3].0).unwrap();
+        p.read_file(&all[0].0).unwrap();
+        p.read_file(&all[1].0).unwrap();
+        assert!(o.handles.lock_or_recover().map.contains_key(&keep));
+        assert!(!o.handles.lock_or_recover().map.contains_key(&last));
+        // unloading drops them even while someone holds the package open
+        let future = SystemTime::now() + Duration::from_secs(60);
+        assert!(p.unload_if_idle(future));
+        assert!(o.handles.lock_or_recover().map.is_empty());
+        assert!(!p.is_open());
+        // and reading again reopens
+        assert_eq!(p.read_file(&all[0].0).unwrap(), all[0].1);
+        drop(o);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_reads_return_the_right_bytes() {
+        let (p, dir) = package("concurrent");
+        p.opened().unwrap().handles.lock_or_recover().cap = 5;
+        let all = files();
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let (p, all) = (&p, &all);
+                s.spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ t as u64;
+                    let mut buf = vec![0u8; 40_000];
+                    for _ in 0..300 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        // half the threads share the big files
+                        let i = if t % 2 == 0 {
+                            (x % 2) as usize
+                        } else {
+                            (x % all.len() as u64) as usize
+                        };
+                        let (path, c) = &all[i];
+                        let off = (x >> 8) as usize % c.len();
+                        let len = ((x >> 40) as usize % buf.len()) + 1;
+                        let ino = p.opened().unwrap().ino_of_path(path).unwrap();
+                        let n = p.node_read(ino, off as u64, &mut buf[..len]).unwrap();
+                        assert_eq!(&buf[..n], &c[off..(off + len).min(c.len())], "{path}");
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dir_index_finds_names_in_any_order() {
+        let e = |n: &str, ino| DirEntry {
+            name: n.into(),
+            ino,
+            kind: FileKind::File,
+        };
+        let sorted = Dir::new(vec![e("a", 2), e("b", 3), e("c", 4)]);
+        assert!(sorted.order.is_none());
+        let mixed = Dir::new(vec![e("zz", 2), e("a", 3), e("m", 4), e("b", 5)]);
+        assert!(mixed.order.is_some());
+        for d in [&sorted, &mixed] {
+            for x in d.list.iter() {
+                assert_eq!(d.find(&x.name).unwrap().ino, x.ino);
+            }
+            assert!(d.find("nope").is_none());
+            assert!(d.find("").is_none());
+        }
     }
 }
