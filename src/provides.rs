@@ -318,6 +318,9 @@ pub const IOC_LIST: u8 = 2;
 pub const IOC_PACKAGES: u8 = 3;
 /// Request number: the loaded databases.
 pub const IOC_DATABASES: u8 = 4;
+/// Request number: the daemon's status, as (key, value) entries (see
+/// [`Db::status`](crate::Db::status)).
+pub const IOC_STATUS: u8 = 5;
 /// [`IOC_LIST`] request flag: cut paths after the next `/` past the
 /// prefix, listing each such directory once (`man/` → `man/man1/`, ...).
 pub const LIST_COLLAPSE: u32 = 1;
@@ -460,6 +463,18 @@ impl<'a> From<&'a PackageInfo> for Wire<'a> {
             mode: 0,
             size: p.size,
             flags,
+        }
+    }
+}
+
+/// A status entry: (key, value).
+impl<'a> From<&'a (&'static str, String)> for Wire<'a> {
+    fn from(kv: &'a (&'static str, String)) -> Wire<'a> {
+        Wire {
+            strs: [Cow::Borrowed(kv.0), Cow::Borrowed(&kv.1), Cow::Borrowed("")],
+            mode: 0,
+            size: 0,
+            flags: 0,
         }
     }
 }
@@ -716,6 +731,11 @@ pub(crate) fn serve(
                 .collect();
             !list.iter().all(|d| reply.push(d))
         }
+        IOC_STATUS => {
+            // a handful of short entries: no paging
+            let st = db.status();
+            !st.iter().all(|kv| reply.push(kv))
+        }
         _ => return Err(ENOTTY),
     };
     if more && reply.count() == 0 {
@@ -824,6 +844,22 @@ pub fn list(
     paged(mount, IOC_LIST, flags, prefix, platform, parse_reply, |p| {
         p.path.clone()
     })
+}
+
+/// Decode an [`IOC_STATUS`] reply: its (key, value) entries.
+pub fn parse_status(buf: &[u8]) -> Option<Vec<(String, String)>> {
+    let (raw, _) = parse_raw(buf)?;
+    Some(raw.into_iter().map(|([k, v, _], ..)| (k, v)).collect())
+}
+
+/// Ask the daemon mounted on `mount` for its status: (key, value) pairs,
+/// `version` and `build` first (see [`Db::status`](crate::Db::status)). A
+/// daemon older than this request fails it with `ENOTTY`.
+#[cfg(feature = "fuse")]
+pub fn status(mount: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
+    let mut req = request(0, "", "", "", CLIENT_BUF).ok_or(std::io::ErrorKind::InvalidInput)?;
+    ioctl(mount, IOC_STATUS, &mut req)?;
+    parse_status(&req).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
 /// Ask the daemon mounted on `mount` for its loaded databases.

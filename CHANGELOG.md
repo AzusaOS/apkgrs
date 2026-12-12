@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `APKG_IOC_STATUS` and `apkg-ctl status`: the running daemon's version,
+  build date, platform, database, channel, repository URL and whether the
+  repository is reachable, as key/value pairs. The library has
+  `apkg::BUILD_DATE` and `Db::status`.
+
 - `-cache_max <size>` and `-min_free <percent>` bound the package cache:
   the least recently used cached packages are evicted when the cache grows
   past the size, or when free space on its filesystem drops below the

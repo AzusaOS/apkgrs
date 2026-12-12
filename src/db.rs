@@ -528,6 +528,31 @@ impl Db {
 
     /// The loaded databases (the primary one, and those other platforms
     /// opened since), sorted by platform name.
+    /// The daemon's status as (key, value) pairs, in a fixed order:
+    /// `version` and `build` (of this build), `platform` (the primary
+    /// database's), `database` (name), `channel`, `prefix` (repository URL),
+    /// and `repository`: `offline`, `unreachable` (downloads fail at once
+    /// for now) or `reachable`. Later versions may add keys.
+    pub fn status(&self) -> Vec<(&'static str, String)> {
+        let net = &self.shared.net;
+        let repo = if net.is_offline() {
+            "offline"
+        } else if net.is_down() {
+            "unreachable"
+        } else {
+            "reachable"
+        };
+        vec![
+            ("version", crate::VERSION.to_string()),
+            ("build", crate::BUILD_DATE.to_string()),
+            ("platform", self.archos().to_string()),
+            ("database", self.name().to_string()),
+            ("channel", self.channel().to_string()),
+            ("prefix", self.shared.cfg.prefix.clone()),
+            ("repository", repo.to_string()),
+        ]
+    }
+
     pub fn databases(&self) -> Vec<crate::provides::DatabaseInfo> {
         let primary = self.shared.cfg.archos;
         let subs: Vec<Arc<SubDb>> = self
@@ -2272,6 +2297,36 @@ mod tests {
             assert_eq!(ask(nr, "bin/ls", "linux.arm64"), Err(6), "request {nr}");
         }
         assert_eq!(db.databases().len(), 1);
+    }
+
+    #[test]
+    fn status_is_answered() {
+        use crate::provides::{IOC_STATUS, parse_status, request, serve};
+        let db = sample_db("status");
+        let st = db.status();
+        let keys: Vec<&str> = st.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            [
+                "version",
+                "build",
+                "platform",
+                "database",
+                "channel",
+                "prefix",
+                "repository"
+            ]
+        );
+        assert_eq!(st[0].1, crate::VERSION);
+        assert_eq!(st[2].1, "linux.amd64");
+        assert_eq!(st[4].1, "stable");
+        assert_eq!(st[6].1, "reachable");
+        let req = request(0, "", "", "", 1024).unwrap();
+        let got = parse_status(&serve(&db, IOC_STATUS, &req, 1024).unwrap()).unwrap();
+        let want: Vec<(String, String)> = st.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(got, want);
+        db.set_offline(true);
+        assert_eq!(db.status()[6].1, "offline");
     }
 
     #[test]

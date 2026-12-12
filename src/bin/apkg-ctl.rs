@@ -27,7 +27,9 @@ fn usage() -> ! {
                                    packages whose full name starts with <prefix>, the\n  \
                                    current version of each; -a: every version\n  \
            databases               the loaded databases (the host platform's, and those\n  \
-                                   of other platforms looked up since)\n\
+                                   of other platforms looked up since)\n  \
+           status                  the daemon's version, build date, platform, channel,\n  \
+                                   repository and whether it is reachable\n\
          \n\
          output (tab-separated):\n  \
            provides, ls: path, package, octal mode, size, current|older, symlink target\n  \
@@ -35,7 +37,9 @@ fn usage() -> ! {
                          name resolves to has it)\n  \
            packages:     full name, name without version, size, current|older,\n  \
                          signed|unsigned\n  \
-           databases:    platform, name, version, package count, primary|other\n\
+           databases:    platform, name, version, package count, primary|other\n  \
+           status:       key, value (version, build, platform, database, channel,\n  \
+                         prefix, repository: reachable|unreachable|offline)\n\
          \n\
          exit status: 0 found, 1 nothing found, 2 error"
     );
@@ -101,7 +105,7 @@ fn main() {
         "provides" => &[],
         "ls" => &["-d"],
         "packages" => &["-a"],
-        "databases" => &[],
+        "databases" | "status" => &[],
         _ => usage(),
     };
     if flags.iter().any(|f| !allowed.contains(&f.as_str())) {
@@ -140,6 +144,17 @@ fn main() {
                     merged.entry(e.path.clone()).or_insert(e);
                 }
                 provided(&mut out, &merged.into_values().collect::<Vec<_>>())
+            })
+        }
+        "status" => {
+            if arg.is_some() {
+                usage();
+            }
+            apkg::provides::status(&m).map(|l| {
+                for (k, v) in &l {
+                    out.push_str(&format!("{k}\t{v}\n"));
+                }
+                l.len()
             })
         }
         "databases" => {
@@ -184,6 +199,14 @@ fn main() {
             exit(if n == 0 { 1 } else { 0 })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => exit(1),
+        // ENOTTY: a daemon older than this request
+        Err(e) if e.raw_os_error() == Some(25) => {
+            eprintln!(
+                "apkg-ctl: the daemon on {} does not support `{cmd}`: it is an older version",
+                m.display()
+            );
+            exit(2)
+        }
         // ENXIO: the daemon could not load that platform's database
         Err(e) if e.raw_os_error() == Some(6) => {
             eprintln!("apkg-ctl: the repository has no {} database", platforms[0]);

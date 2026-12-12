@@ -54,6 +54,7 @@ apkg request reads and writes one buffer, so the number is
 | 2 | `APKG_IOC_LIST`: provided paths starting with a prefix | prefix, e.g. `man/man1/a` | last path received |
 | 3 | `APKG_IOC_PACKAGES`: packages whose name starts with a prefix | prefix, e.g. `dev-lang.python` | last name received |
 | 4 | `APKG_IOC_DATABASES`: the loaded databases | (unused, empty) | last platform received |
+| 5 | `APKG_IOC_STATUS`: the daemon's version and state | (unused, empty) | (unused) |
 
 `size` is chosen by the caller, from 64 to 16383 bytes (the size field has
 14 bits). Bigger buffers mean fewer round trips for listings; 16376 is a
@@ -182,6 +183,25 @@ socket's status page lists.
 
 Entries are sorted by platform.
 
+### Status (`APKG_IOC_STATUS`)
+
+The daemon's version and state, as (key, value) entries: string 1 is the
+key, string 2 the value, string 3 empty, `mode` and `size` 0. In this
+order:
+
+| key | value |
+|-----|-------|
+| `version` | the daemon's version, e.g. `0.0.13` |
+| `build` | its build date tag, `YYYYMMDDhhmmss` UTC (the self-updater compares it with `azusa.apkg.core`'s) |
+| `platform` | the host platform, the primary database's: `linux.amd64` |
+| `database` | the database name: `main` |
+| `channel` | the release channel: `stable` |
+| `prefix` | the repository URL |
+| `repository` | `reachable`, `unreachable` (a download just failed: downloads fail at once for a while) or `offline` |
+
+Later versions may add keys: look entries up by key. A daemon older than
+this request answers `ENOTTY`, which also tells a client it lacks it.
+
 ### Listings
 
 A listing returns what fits in the buffer. While the reply has
@@ -220,7 +240,8 @@ match apkg::provides::handle_ioctl(&db, cmd, &input, out_size) {
 ```
 
 `apkg::provides` also has the request encoder (`request`), the reply
-decoders (`parse_reply`, `parse_packages`, `parse_databases`) and the
+decoders (`parse_reply`, `parse_packages`, `parse_databases`,
+`parse_status`) and the
 constants of this document.
 
 ## C
@@ -233,6 +254,7 @@ constants of this document.
 #define APKG_IOC_LIST       2
 #define APKG_IOC_PACKAGES   3
 #define APKG_IOC_DATABASES  4
+#define APKG_IOC_STATUS     5
 #define APKG_IOC(nr, size)  _IOC(_IOC_READ | _IOC_WRITE, 'a', (nr), (size))
 
 #define APKG_LIST_COLLAPSE  1u
@@ -370,6 +392,7 @@ dev-lang.python.core.2.7.16.linux.amd64	dev-lang.python.core	20019	older	signed
 | `provides <path>`, `ls [-d] [<prefix>]` | path, package, octal mode, size, `current` or `older`, symlink target (when there is one) |
 | `packages [-a] [<prefix>]` | full name, name without version, size, `current` or `older`, `signed` or `unsigned` |
 | `databases` | platform, name, version, package count, `primary` or `other` |
+| `status` | key, value: `version`, `build`, `platform`, `database`, `channel`, `prefix`, `repository` |
 
 Without `-platform`, each query covers this machine's platform, then
 `<os>.any` and `any.any`: `provides` lists their providers in that order,

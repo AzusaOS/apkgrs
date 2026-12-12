@@ -154,6 +154,11 @@ pub mod __private {
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Build date tag (`YYYYMMDDhhmmss`, UTC) of this build: the daemon's
+/// self-updater compares it with `azusa.apkg.core`'s. `unknown` when the
+/// build had none (see `build.rs`).
+pub const BUILD_DATE: &str = env!("APKG_DATE_TAG");
+
 static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A log handler (see [`set_logger`]).

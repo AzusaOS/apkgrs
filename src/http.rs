@@ -111,6 +111,16 @@ impl Net {
         self.offline.store(offline, Ordering::Relaxed);
     }
 
+    /// Whether the repository is currently known unreachable (a download
+    /// failed so in the last moments: downloads fail at once until it is
+    /// tried again).
+    pub(crate) fn is_down(&self) -> bool {
+        self.down
+            .lock_or_recover()
+            .as_ref()
+            .is_some_and(|d| Instant::now() < d.until)
+    }
+
     pub(crate) fn is_offline(&self) -> bool {
         self.offline.load(Ordering::Relaxed)
     }

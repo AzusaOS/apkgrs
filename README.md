@@ -135,6 +135,10 @@ $ apkg-ctl ls -d man/                 # the directories under man/: man/man1/, .
 $ apkg-ctl packages dev-lang.python   # packages, current versions (-a: all)
 $ apkg-ctl databases                  # loaded databases and their versions
 linux.amd64	main	20261212093000	13746	primary
+$ apkg-ctl status                     # the daemon's version, build and state
+version	0.0.13
+build	20261213010000
+...
 ```
 
 When several versions of a package have the file, the one its name resolves
