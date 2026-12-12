@@ -838,14 +838,32 @@ impl Server {
 
     /// The class of a request just read (see [`pool`]), without waiting
     /// for anything. Everything is first tried as local (in local-only
-    /// mode when possible, see `serve`), but a name with the
-    /// suffix of a platform whose database is not loaded yet: loading it
-    /// goes through the network outside of local-only mode's reach.
+    /// mode when possible, see `serve`), but a name with the suffix of a
+    /// platform whose database is not loaded yet, and an ioctl query
+    /// naming such a platform: loading it goes through the network outside
+    /// of local-only mode's reach.
     fn classify(&self, h: &InHeader, body: &[u8]) -> pool::Class {
         if h.opcode == abi::LOOKUP
             && h.nodeid == db::ROOT_INO
             && let Ok(name) = std::str::from_utf8(cstr(body))
             && let Some((_, ao)) = crate::ArchOs::split_suffix(name)
+            && ao != self.db.archos()
+            && !self.db.subs().contains(&ao)
+        {
+            return pool::Class::Remote;
+        }
+        // an apkg query naming a platform whose database is not loaded:
+        // answering it loads (downloads) that database first
+        if h.opcode == abi::IOCTL
+            && let Some(cmd) = u32_at(body, 12)
+            && matches!(
+                (cmd & 0xff) as u8,
+                crate::provides::IOC_PROVIDES
+                    | crate::provides::IOC_LIST
+                    | crate::provides::IOC_PACKAGES
+            )
+            && let Some(req) = body.get(32..).and_then(crate::provides::parse_request)
+            && let Some(ao) = crate::ArchOs::parse(req.platform)
             && ao != self.db.archos()
             && !self.db.subs().contains(&ao)
         {
