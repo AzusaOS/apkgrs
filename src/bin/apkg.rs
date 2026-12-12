@@ -548,8 +548,17 @@ fn self_updater(core: &Path, exe: &Path, server: &Server, state_file: &Path) {
 
 /// Database update, then cache cleanup if enabled.
 fn maintenance(db: &Db, cache_age: Duration) {
-    if let Err(e) = db.update() {
-        log!("apkgdb: update failed: {e}");
+    match db.update() {
+        Ok(_) => {}
+        // What the cleanup deletes could not be downloaded again: keep
+        // everything until the repository is back.
+        Err(e) if e.is_unreachable() => {
+            log!(
+                "apkgdb: update failed: {e}; no cache cleanup while the repository is unreachable"
+            );
+            return;
+        }
+        Err(e) => log!("apkgdb: update failed: {e}"),
     }
     if cache_age.is_zero() {
         return;

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- When the repository can't be reached, downloads fail at once for 30
+  seconds instead of each waiting up to 30 seconds for its connection to
+  time out; then the next download tries again. Cached data is served as
+  before. The daemon logs when the repository goes down and comes back.
+- The daemon skips its hourly cache cleanup while the repository is
+  unreachable: packages unused for `-cache_days` are only deleted when they
+  could be downloaded again.
+
 ## [0.0.11](https://github.com/AzusaOS/apkgrs/compare/v0.0.10...v0.0.11) - 2026-12-12
 
 ### Other

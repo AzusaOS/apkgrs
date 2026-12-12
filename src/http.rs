@@ -3,11 +3,16 @@
 //! HTTP/2 and TLS), and the checks applied to every answer.
 
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::sync::LockExt as _;
+
+/// After the repository could not be reached, how long downloads fail at
+/// once instead of each waiting for its own connection to time out.
+const DOWN_RETRY: Duration = Duration::from_secs(30);
 
 /// Performs the HTTP GET requests of a [`Db`](crate::Db): database
 /// updates and package blocks. Set one with
@@ -75,10 +80,21 @@ impl Fetcher for RsurlFetcher {
     }
 }
 
-/// The network side of a database: its fetcher and the offline switch.
+/// The network side of a database: its fetcher, the offline switch and
+/// the unreachable state.
 pub(crate) struct Net {
     fetcher: Arc<dyn Fetcher>,
     offline: AtomicBool,
+    down: Mutex<Option<Down>>,
+    retry: Duration,
+}
+
+/// The repository could not be reached: until `until`, requests fail at
+/// once with an error of kind `kind`. Then the next request tries again.
+struct Down {
+    until: Instant,
+    kind: io::ErrorKind,
+    cause: String,
 }
 
 impl Net {
@@ -86,6 +102,8 @@ impl Net {
         Net {
             fetcher: fetcher.unwrap_or_else(|| Arc::new(RsurlFetcher)),
             offline: AtomicBool::new(offline),
+            down: Mutex::new(None),
+            retry: DOWN_RETRY,
         }
     }
 
@@ -104,7 +122,47 @@ impl Net {
                 io::Error::new(io::ErrorKind::NotConnected, "offline mode"),
             ));
         }
-        self.fetcher.get(url, range)
+        let now = Instant::now();
+        if let Some(d) = self.down.lock_or_recover().as_ref()
+            && now < d.until
+        {
+            let wait = (d.until - now).as_secs() + 1;
+            return Err(Error::unreachable(
+                url,
+                io::Error::new(
+                    d.kind,
+                    format!(
+                        "{} (repository unreachable, next attempt in {wait} s)",
+                        d.cause
+                    ),
+                ),
+            ));
+        }
+        let r = self.fetcher.get(url, range);
+        let mut down = self.down.lock_or_recover();
+        match &r {
+            Err(Error::Unreachable { source, .. }) => {
+                if down.is_none() {
+                    crate::log!(
+                        "apkgdb: repository unreachable ({source}), downloads fail at once for {} s",
+                        self.retry.as_secs()
+                    );
+                }
+                *down = Some(Down {
+                    until: Instant::now() + self.retry,
+                    kind: source.kind(),
+                    cause: source.to_string(),
+                });
+            }
+            // any answer, error statuses included: it is reachable
+            Ok(_) => {
+                if down.take().is_some() {
+                    crate::log!("apkgdb: repository reachable again");
+                }
+            }
+            Err(_) => {}
+        }
+        r
     }
 
     /// GET a URL; returns the status code and body.
@@ -172,4 +230,96 @@ pub(crate) fn post(url: &str, content_type: &str, body: Vec<u8>) -> Result<(u16,
 /// Percent-encode the characters of a repository path that S3 mangles.
 pub(crate) fn escape_path(p: &str) -> String {
     p.replace('+', "%2B")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Down while `down` is set; counts the requests that reach it.
+    #[derive(Default)]
+    struct Flaky {
+        down: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl Fetcher for Flaky {
+        fn get(&self, url: &str, _range: Option<(u64, u64)>) -> Result<Response> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.down.load(Ordering::SeqCst) {
+                return Err(Error::unreachable(
+                    url,
+                    io::Error::from(io::ErrorKind::TimedOut),
+                ));
+            }
+            Ok(Response::new(200, b"ok".to_vec()))
+        }
+    }
+
+    fn net(f: &Arc<Flaky>, retry: Duration) -> Net {
+        let mut n = Net::new(Some(f.clone()), false);
+        n.retry = retry;
+        n
+    }
+
+    #[test]
+    fn unreachable_fails_fast_then_retries() {
+        let f = Arc::new(Flaky::default());
+        let n = net(&f, Duration::from_millis(200));
+        f.down.store(true, Ordering::SeqCst);
+        let e = n.get("https://x/a").unwrap_err();
+        assert!(e.is_unreachable());
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        // within the window: no request, same kind of error
+        for _ in 0..5 {
+            match n.get_range("https://x/b", 0, 10).unwrap_err() {
+                Error::Unreachable { source, .. } => {
+                    assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+                    assert!(source.to_string().contains("next attempt in"), "{source}");
+                }
+                other => panic!("{other}"),
+            }
+        }
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        // after it, the next request tries again, and works
+        f.down.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(n.get_ok("https://x/c").unwrap(), b"ok");
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+        assert!(n.down.lock_or_recover().is_none());
+    }
+
+    #[test]
+    fn a_failed_retry_starts_a_new_window() {
+        let f = Arc::new(Flaky::default());
+        let n = net(&f, Duration::from_millis(100));
+        f.down.store(true, Ordering::SeqCst);
+        n.get("https://x/a").unwrap_err();
+        std::thread::sleep(Duration::from_millis(150));
+        n.get("https://x/a").unwrap_err();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+        n.get("https://x/a").unwrap_err();
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn error_statuses_count_as_reachable() {
+        struct NotFound(AtomicUsize);
+        impl Fetcher for NotFound {
+            fn get(&self, _url: &str, _range: Option<(u64, u64)>) -> Result<Response> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(404, Vec::new()))
+            }
+        }
+        let f = Arc::new(NotFound(AtomicUsize::new(0)));
+        let n = Net::new(Some(f.clone()), false);
+        for _ in 0..3 {
+            assert_eq!(
+                n.get_ok("https://x/a").unwrap_err().status_code(),
+                Some(404)
+            );
+        }
+        assert_eq!(f.0.load(Ordering::SeqCst), 3);
+    }
 }

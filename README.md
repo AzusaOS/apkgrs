@@ -82,6 +82,16 @@ and only installs binaries built from this project with a newer build date. The 
 lists packages, and `?sub=linux.arm64` selects another platform. A UDP
 `DISCOVER` datagram is answered with `tcp/<port>`.
 
+### Without network
+
+Once the database has been downloaded, the daemon starts and runs without
+network: names resolve from the local index, and packages already in the
+cache are served from it. Only blocks never downloaded fail, with `EIO`.
+When the repository can't be reached, downloads fail at once for 30 seconds
+instead of each waiting for its own timeout, then the next one tries again.
+No cache cleanup runs while the repository is unreachable, so nothing is
+deleted that couldn't be downloaded again.
+
 ### Filesystem layout
 
 * `/pkg/main` itself cannot be listed. Looking up a name resolves a package:

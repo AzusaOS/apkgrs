@@ -734,12 +734,9 @@ mod tests {
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
             }
             match self.fail_next.swap(0, Ordering::SeqCst) {
-                1 => {
-                    return Err(Error::unreachable(
-                        url,
-                        std::io::Error::other("test failure"),
-                    ));
-                }
+                // not Unreachable: that would make the next requests
+                // fail at once (see the http tests)
+                1 => return Err(Error::Http(format!("{url}: test failure"))),
                 2 => panic!("fetcher panics"),
                 _ => {}
             }
