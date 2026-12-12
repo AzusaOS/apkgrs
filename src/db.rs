@@ -2025,12 +2025,28 @@ mod tests {
         pins: &[(&str, &str)],
         fetcher: impl Fetcher + 'static,
     ) -> Db {
+        provides_db_cfg(name, pkgs, pins, fetcher, |_| {})
+    }
+
+    /// The directory of the test database `name`.
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("apkg-prov-{name}-{}", std::process::id()))
+    }
+
+    fn provides_db_cfg(
+        name: &str,
+        pkgs: &[ProvPkg<'_>],
+        pins: &[(&str, &str)],
+        fetcher: impl Fetcher + 'static,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Db {
         use crate::apdb::{PackageRecord, Pin};
-        let dir = std::env::temp_dir().join(format!("apkg-prov-{name}-{}", std::process::id()));
+        let dir = test_dir(name);
         let _ = std::fs::remove_dir_all(&dir);
         let mut cfg = Config::new("main", &dir).with_fetcher(fetcher);
         cfg.archos = H;
         cfg.channel = "stable".into();
+        tweak(&mut cfg);
         let recs = pkgs
             .iter()
             .enumerate()
@@ -2686,6 +2702,92 @@ mod tests {
         assert!(current.contains(&"a.b.c.1.2.linux.amd64".to_string()));
         assert!(current.contains(&"p.q.r.7.1.linux.amd64".to_string()));
         assert!(current.contains(&"a.b.cd.1.linux.amd64".to_string()));
+    }
+
+    /// Write a squashfs image with one file at `path`.
+    fn squashfs_image(path: &Path) {
+        use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
+        let mut dev = fstool::block::FileBackend::create(path, 1 << 20).unwrap();
+        let mut sq = Squashfs::format(&mut dev, &FormatOpts::default()).unwrap();
+        let src = fstool::fs::FileSource::Reader {
+            reader: Box::new(std::io::Cursor::new(b"hi".to_vec())),
+            len: 2,
+        };
+        sq.create_file(&mut dev, "/hello", src, EntryMeta::default(), Vec::new())
+            .unwrap();
+        sq.flush(&mut dev).unwrap();
+    }
+
+    #[test]
+    fn unsigned_images_mix_with_signed_packages() {
+        let udir = test_dir("mixed-unsigned");
+        let _ = std::fs::remove_dir_all(&udir);
+        std::fs::create_dir_all(&udir).unwrap();
+        for n in ["t.app.core.1.5.linux.amd64", "t.new.core.1.linux.amd64"] {
+            squashfs_image(&udir.join(format!("{n}.squashfs")));
+        }
+        let db = provides_db_cfg(
+            "mixed",
+            &[
+                ("t.app.core.1.0.linux.amd64", &[]),
+                ("t.app.core.2.0.linux.amd64", &[]),
+                ("t.lib.libs.1.0.linux.amd64", &[]),
+            ],
+            &[],
+            Empty,
+            |cfg| cfg.unsigned = Some(udir.clone()),
+        );
+        let list = |after: &str, all, limit| {
+            db.list_packages(H, "t.", after, all, limit)
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.name, p.current, p.unsigned))
+                .collect::<Vec<_>>()
+        };
+        let s = |n: &str, current, unsigned| (format!("{n}.linux.amd64"), current, unsigned);
+        assert_eq!(
+            list("", false, 100),
+            [
+                s("t.app.core.1.5", true, true),
+                s("t.lib.libs.1.0", true, false),
+                s("t.new.core.1", true, true),
+            ]
+        );
+        let all = [
+            s("t.app.core.1.0", false, false),
+            s("t.app.core.1.5", true, true),
+            s("t.app.core.2.0", false, false),
+            s("t.lib.libs.1.0", true, false),
+            s("t.new.core.1", true, true),
+        ];
+        assert_eq!(list("", true, 100), all);
+        // one at a time
+        let mut got = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = list(&after, true, 1);
+            let Some(last) = page.last() else { break };
+            after = last.0.clone();
+            got.extend(page);
+        }
+        assert_eq!(got, all);
+        // the unsigned image wins lookups, even older
+        let p = db.find("t.app.core").unwrap();
+        assert!(p.is_unsigned() && p.name() == "t.app.core.1.5.linux.amd64");
+        assert_eq!(
+            db.find("t.app.core.2.0.linux.amd64").unwrap().name(),
+            "t.app.core.2.0.linux.amd64"
+        );
+        // released while idle, it comes back as the same instance
+        let ino = p.start_ino();
+        drop(p);
+        db.unload_idle(Duration::ZERO);
+        match db.node(ino).unwrap() {
+            Node::PackageLink(p) => assert!(p.is_unsigned() && p.start_ino() == ino),
+            n => panic!("{n:?}"),
+        }
+        assert_eq!(db.find("t.app.core").unwrap().start_ino(), ino);
+        let _ = std::fs::remove_dir_all(&udir);
     }
 
     #[test]
