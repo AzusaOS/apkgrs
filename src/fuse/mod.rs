@@ -710,21 +710,24 @@ impl Server {
     fn worker(self: &Arc<Self>, extra: bool) {
         IN_WORKER.set(true);
         let mut buf = vec![0u8; BUF_SIZE];
+        // a queued request this worker took when it finished the last one
+        // (see `pool`)
+        let mut next: Option<pool::Job> = None;
         loop {
-            // requests queued for a worker first (see `pool`)
-            let job = self.pool.lock_or_recover().next_job();
-            if let Some(job) = job {
+            if let Some(job) = next.take() {
                 if job.spawn {
                     self.spawn_worker();
                 }
-                match InHeader::parse(&job.req) {
+                next = match InHeader::parse(&job.req) {
                     Some(h) => self.serve(job.class, &h, &job.req),
                     // parsed before it was queued: never happens
                     None => {
                         self.inflight.fetch_sub(1, Ordering::SeqCst);
-                        self.pool.lock_or_recover().finish(job.class, job.uid);
+                        let mut p = self.pool.lock_or_recover();
+                        p.finish(job.class, job.uid);
+                        p.next_job()
                     }
-                }
+                };
                 continue;
             }
             if !self.take_reader(extra) {
@@ -804,7 +807,7 @@ impl Server {
                     pool::Admit::Queued => continue,
                 }
             };
-            self.serve(class, &h, &buf[..n]);
+            next = self.serve(class, &h, &buf[..n]);
         }
     }
 
@@ -849,28 +852,30 @@ impl Server {
     /// give the worker back to the pool. A local request is answered in
     /// local-only mode: if it needs the network, it is deferred to the
     /// remote share instead (still counted in `inflight`).
-    fn serve(&self, class: pool::Class, h: &InHeader, req: &[u8]) {
+    fn serve(&self, class: pool::Class, h: &InHeader, req: &[u8]) -> Option<pool::Job> {
+        let mut class = class;
         if class == pool::Class::Local && Self::local_first(h.opcode) {
             match crate::remote::local_only(|| self.reply(h, req)) {
                 Some(reply) => self.deliver(h, reply),
                 None => {
-                    let admit = self.pool.lock_or_recover().defer(h.uid, req);
-                    match admit {
-                        pool::Admit::Queued => {}
+                    let mut p = self.pool.lock_or_recover();
+                    match p.defer(h.uid, req) {
+                        pool::Admit::Queued => return p.next_job(),
+                        // the queue is full: answered by this worker now
                         pool::Admit::Run { .. } => {
+                            drop(p);
+                            class = pool::Class::Remote;
                             self.answer(h, req);
-                            self.pool
-                                .lock_or_recover()
-                                .finish(pool::Class::Remote, h.uid);
                         }
                     }
-                    return;
                 }
             }
         } else {
             self.answer(h, req);
         }
-        self.pool.lock_or_recover().finish(class, h.uid);
+        let mut p = self.pool.lock_or_recover();
+        p.finish(class, h.uid);
+        p.next_job()
     }
 
     /// INTERRUPT: a request still queued is answered `EINTR` at once and
