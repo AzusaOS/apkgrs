@@ -69,7 +69,8 @@ Options:
 | `-load_unsigned` | | serve unsigned squashfs images from `<data>/unsigned` (dangerous: not verified) |
 | `-cache_days <n>` | `30` | hourly, delete cached packages unused for `n` days (`0` keeps everything) |
 | `-cache_max <size>` | `0` (none) | evict least recently used cached packages when the cache takes more than `size` bytes (`K`, `M`, `G`, `T` suffixes) |
-| `-min_free <pct>` | `0` (none) | evict them when free space on the cache's filesystem drops below `pct` percent |
+| `-min_free <pct>` | `10` | evict them when free space on the cache's filesystem drops below `pct` percent (`0`: never), capped by `-min_free_max` |
+| `-min_free_max <size>` | `2G` | at most this much free space is asked for (`0`: no cap): by default the daemon keeps min(10%, 2 GiB) free |
 
 Non-root mounts need `fusermount3` (or `fusermount`). As root, if
 `<base>/.<db>-rw` exists, the package tree is mounted read-only on

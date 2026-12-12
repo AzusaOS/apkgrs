@@ -85,6 +85,9 @@ pub struct Config {
     /// Least free space to keep on the cache's filesystem, in percent of
     /// its size; 0 (the default): none. See [`Db::trim_cache`].
     pub cache_min_free: u8,
+    /// Cap on what [`Config::cache_min_free`] asks for, in bytes; 0: none.
+    /// The daemon keeps min(10%, 2 GiB) free by default.
+    pub cache_min_free_max: u64,
     fetcher: FetcherSlot,
 }
 
@@ -123,6 +126,7 @@ impl Config {
             ldso_extra: Vec::new(),
             cache_max: 0,
             cache_min_free: 0,
+            cache_min_free_max: 0,
             fetcher: FetcherSlot::default(),
         }
     }
@@ -1498,7 +1502,8 @@ impl Db {
     }
 
     /// Evict the least recently used cached packages until the cache meets
-    /// [`Config::cache_max`] and [`Config::cache_min_free`] (nothing to do
+    /// [`Config::cache_max`] and [`Config::cache_min_free`] (capped by
+    /// [`Config::cache_min_free_max`]; nothing to do
     /// when both are 0). Packages used in the last minute and unsigned
     /// images are never evicted; an evicted package open in memory is
     /// closed first, and reads in progress finish through their open file.
@@ -1509,7 +1514,7 @@ impl Db {
         crate::cache::trim(
             &c.path.join(&c.name),
             &|| self.instances(),
-            &crate::cache::Limits::new(c.cache_max, c.cache_min_free),
+            &crate::cache::Limits::new(c.cache_max, c.cache_min_free, c.cache_min_free_max),
         )
     }
 

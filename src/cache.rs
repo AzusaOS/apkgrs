@@ -107,6 +107,9 @@ pub(crate) struct Limits {
     /// percent of its size; 0: none. Only enforced where free space can
     /// be measured (builds with the `fuse` or `tools` feature).
     pub min_free_percent: u8,
+    /// Cap on what `min_free_percent` asks for, in bytes; 0: none. With
+    /// 10% and 2 GiB, a 7 TB filesystem keeps 2 GiB free, a 10 GB one 1 GB.
+    pub min_free_max: u64,
     /// Packages used more recently than this are never evicted: what is
     /// being read right now stays, and the cache can't thrash. The bound
     /// may be exceeded by that much recent use.
@@ -117,10 +120,11 @@ pub(crate) struct Limits {
 pub(crate) const MIN_IDLE: Duration = Duration::from_secs(60);
 
 impl Limits {
-    pub(crate) fn new(max_bytes: u64, min_free_percent: u8) -> Limits {
+    pub(crate) fn new(max_bytes: u64, min_free_percent: u8, min_free_max: u64) -> Limits {
         Limits {
             max_bytes,
             min_free_percent: min_free_percent.min(100),
+            min_free_max,
             min_idle: MIN_IDLE,
         }
     }
@@ -179,7 +183,10 @@ fn excess(limits: &Limits, total: u64, space: Option<(u64, u64)>) -> u64 {
     if limits.min_free_percent > 0
         && let Some((size, avail)) = space
     {
-        let want = (size as u128 * u128::from(limits.min_free_percent) / 100) as u64;
+        let mut want = (size as u128 * u128::from(limits.min_free_percent) / 100) as u64;
+        if limits.min_free_max > 0 {
+            want = want.min(limits.min_free_max);
+        }
         need = need.max(want.saturating_sub(avail));
     }
     need
@@ -360,18 +367,18 @@ mod tests {
         let packages = || live.clone();
 
         // within bounds: nothing to do
-        let out = trim(r, &packages, &Limits::new(total, 0)).unwrap();
+        let out = trim(r, &packages, &Limits::new(total, 0, 0)).unwrap();
         assert_eq!((out.removed, out.kept, out.kept_bytes), (0, 4, total));
-        assert!(trim(r, &packages, &Limits::new(0, 0)).unwrap().kept == 0);
+        assert!(trim(r, &packages, &Limits::new(0, 0, 0)).unwrap().kept == 0);
 
         // one file over: the oldest (a, never opened) goes
-        let out = trim(r, &packages, &Limits::new(total - 1, 0)).unwrap();
+        let out = trim(r, &packages, &Limits::new(total - 1, 0, 0)).unwrap();
         assert_eq!((out.removed, out.freed), (1, ua));
         assert!(!a.exists() && b.exists() && c.exists() && d.exists());
         assert!(!r.join("x").join("a.apkg").exists() && other.exists());
 
         // down to one byte: everything but the package in use
-        let out = trim(r, &packages, &Limits::new(1, 0)).unwrap();
+        let out = trim(r, &packages, &Limits::new(1, 0, 0)).unwrap();
         assert_eq!((out.removed, out.freed), (2, ub + ud));
         assert_eq!((out.kept, out.kept_bytes), (1, uc));
         assert!(!b.exists() && c.exists() && !d.exists());
@@ -379,7 +386,7 @@ mod tests {
         assert!(!r.join("y").join("b.apkg").exists() && r.join("x").exists());
 
         // and once it is idle long enough, it goes too
-        let mut l = Limits::new(1, 0);
+        let mut l = Limits::new(1, 0, 0);
         l.min_idle = Duration::ZERO;
         std::thread::sleep(Duration::from_millis(1100));
         let out = trim(r, &packages, &l).unwrap();
@@ -403,14 +410,14 @@ mod tests {
         );
         let p = Arc::new(p);
         let packages = || vec![p.clone()];
-        let out = trim(&root.0, &packages, &Limits::new(1, 0)).unwrap();
+        let out = trim(&root.0, &packages, &Limits::new(1, 0, 0)).unwrap();
         assert_eq!(out.removed, 0);
         assert!(img.exists());
     }
 
     #[test]
     fn excess_takes_the_stricter_bound() {
-        let l = |max, pct| Limits::new(max, pct);
+        let l = |max, pct| Limits::new(max, pct, 0);
         assert_eq!(excess(&l(0, 0), 500, Some((1000, 0))), 0);
         assert_eq!(excess(&l(400, 0), 500, None), 100);
         // 10% of 1000 must stay free, 30 are: 70 to free
@@ -420,5 +427,8 @@ mod tests {
         // free space unknown: only the size bound applies
         assert_eq!(excess(&l(0, 10), 500, None), 0);
         assert_eq!(excess(&l(0, 200), 0, Some((1000, 0))), 1000);
+        // 10% of 1000 capped at 50: 50 must stay free, 30 are
+        assert_eq!(excess(&Limits::new(0, 10, 50), 500, Some((1000, 30))), 20);
+        assert_eq!(excess(&Limits::new(0, 10, 50), 500, Some((1000, 60))), 0);
     }
 }

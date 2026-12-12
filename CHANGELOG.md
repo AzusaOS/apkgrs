@@ -14,14 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository is reachable, as key/value pairs. The library has
   `apkg::BUILD_DATE` and `Db::status`.
 
-- `-cache_max <size>` and `-min_free <percent>` bound the package cache:
-  the least recently used cached packages are evicted when the cache grows
-  past the size, or when free space on its filesystem drops below the
-  percentage. Checked at startup, hourly (even while the repository is
-  unreachable) and as downloads add data. Packages used in the last minute
-  and unsigned images are never evicted; both are off by default. The
-  library has `Config::cache_max`, `Config::cache_min_free`,
-  `Db::trim_cache` and `Db::downloaded_bytes`.
+- The package cache is bounded: the least recently used cached packages
+  are evicted when free space on its filesystem drops below
+  min(`-min_free` %, `-min_free_max`), by default min(10%, 2 GiB), or when
+  the cache grows past `-cache_max <size>` (no size bound by default).
+  Checked at startup, hourly (even while the repository is unreachable)
+  and as downloads add data. Packages used in the last minute and unsigned
+  images are never evicted. The library has `Config::cache_max`,
+  `Config::cache_min_free`, `Config::cache_min_free_max` (all off by
+  default), `Db::trim_cache` and `Db::downloaded_bytes`.
 
 ### Changed
 

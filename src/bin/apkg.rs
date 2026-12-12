@@ -55,6 +55,8 @@ struct Opts {
     cache_max: u64,
     /// Least free space on the cache's filesystem, in percent (0: none).
     min_free: u8,
+    /// Cap on what `min_free` asks for, in bytes (0: none).
+    min_free_max: u64,
 }
 
 fn usage() -> ! {
@@ -80,7 +82,11 @@ fn usage() -> ! {
                              takes more than <size> bytes (K, M, G, T suffixes; default:\n  \
                              0, no bound)\n  \
            -min_free <pct>   evict them when free space on the cache's filesystem drops\n  \
-                             below <pct> percent (default: 0, never)\n  \
+                             below <pct> percent, capped by -min_free_max (default: 10;\n  \
+                             0: never)\n  \
+           -min_free_max <size>\n  \
+                             at most this much free space is asked for (default: 2G;\n  \
+                             0: no cap): min(10%, 2G) by default\n  \
            -version          print version and exit",
         apkg::DEFAULT_PREFIX
     );
@@ -99,7 +105,8 @@ fn parse_args() -> Opts {
         self_update: true,
         cache_age: DEFAULT_CACHE_AGE,
         cache_max: 0,
-        min_free: 0,
+        min_free: 10,
+        min_free_max: 2 << 30,
         load_unsigned: false,
     };
     let mut args = std::env::args().skip(1);
@@ -133,6 +140,7 @@ fn parse_args() -> Opts {
             }
             "load_unsigned" => o.load_unsigned = true,
             "cache_max" => o.cache_max = parse_size(&val()).unwrap_or_else(|| usage()),
+            "min_free_max" => o.min_free_max = parse_size(&val()).unwrap_or_else(|| usage()),
             "min_free" => {
                 o.min_free = val()
                     .parse::<u8>()
@@ -351,6 +359,7 @@ fn main() {
     let mut cfg = Config::new(&opts.db, &data);
     cfg.cache_max = opts.cache_max;
     cfg.cache_min_free = opts.min_free;
+    cfg.cache_min_free_max = opts.min_free_max;
     // 32-bit binaries this machine runs find their libraries in
     // ld.so.cache too
     if let Some(compat) = cfg.archos.compat() {
