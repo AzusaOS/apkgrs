@@ -40,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Hardened against damaged or forged input: the ioctl server never writes
+  a reply larger than the caller's buffer, even under 8 bytes (`ERANGE`),
+  and a local index whose head was rewritten (with a matching checksum) can
+  no longer make the daemon allocate a forged section length and abort: a
+  section past the end of the file is refused first. Randomized tests
+  cover the ioctl requests and replies, paging, name lookups, the control
+  socket, and damaged local index and package files.
 - Name lookups and inode resolution (every FUSE LOOKUP and GETATTR) no
   longer contend on shared locks: they scale with the FUSE worker threads
   (exact-name lookups about 14× faster at 16 threads, inode resolution

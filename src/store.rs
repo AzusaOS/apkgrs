@@ -74,14 +74,32 @@ pub struct StoredPackage {
 }
 
 /// An open index file, read by offset.
-struct Handle(PFile);
+struct Handle(PFile, u64);
 
 impl Handle {
-    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
-        if self.0.read_at(buf, off)? != buf.len() {
+    /// The open file and its length when opened (the file is never
+    /// modified in place: a new index is renamed over it).
+    fn new(f: File) -> std::io::Result<Handle> {
+        let len = f.metadata()?.len();
+        Ok(Handle(PFile::new(f), len))
+    }
+
+    /// Read `len` bytes at `off`. Offsets and lengths come from the head,
+    /// which whoever owns the data directory can rewrite along with its
+    /// (unkeyed) checksum: a range past the end of the file is refused
+    /// before anything is allocated for it.
+    fn read_vec(&self, off: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        if off.checked_add(len).is_none_or(|end| end > self.1) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "section out of the index file",
+            ));
+        }
+        let mut buf = vec![0u8; len as usize];
+        if self.0.read_at(&mut buf, off)? != buf.len() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(())
+        Ok(buf)
     }
 }
 
@@ -305,7 +323,7 @@ impl Store {
         let version = String::from_utf8_lossy(c.varblob(64)?).into_owned();
         let mut st = Store {
             file: file.to_path_buf(),
-            handle: Some(Handle(PFile::new(handle))),
+            handle: Some(Handle::new(handle)?),
             format,
             version,
             ..Default::default()
@@ -530,11 +548,12 @@ impl Store {
 
     /// Read a package's raw JSON metadata from disk.
     pub fn read_meta(&self, p: &StoredPackage) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; p.meta_len as usize];
-        if !buf.is_empty() {
+        let buf = if p.meta_len == 0 {
+            Vec::new()
+        } else {
             let f = self.handle.as_ref().ok_or(Error::NotFound)?;
-            f.read_exact_at(&mut buf, p.meta_off)?;
-        }
+            f.read_vec(p.meta_off, u64::from(p.meta_len))?
+        };
         if p.meta_sum.is_some_and(|sum| sig::sha256(&buf) != sum) {
             return Err(Error::Integrity(format!(
                 "{}: metadata checksum mismatch in {}",
@@ -559,8 +578,7 @@ impl Store {
                     sum,
                 } => {
                     let f = self.handle.as_ref().ok_or("index not open")?;
-                    let mut buf = vec![0u8; usize::try_from(*len).map_err(|e| e.to_string())?];
-                    f.read_exact_at(&mut buf, *off).map_err(|e| e.to_string())?;
+                    let buf = f.read_vec(*off, *len).map_err(|e| e.to_string())?;
                     if sig::sha256(&buf) != *sum {
                         return Err(format!(
                             "ld.so.cache entries checksum mismatch in {}",
@@ -591,9 +609,7 @@ impl Store {
                 return Ok(provides::Table::default());
             };
             let f = self.handle.as_ref().ok_or("index not open")?;
-            let mut buf = vec![0u8; usize::try_from(sec.len).map_err(|e| e.to_string())?];
-            f.read_exact_at(&mut buf, sec.off)
-                .map_err(|e| e.to_string())?;
+            let buf = f.read_vec(sec.off, sec.len).map_err(|e| e.to_string())?;
             if sig::sha256(&buf) != sec.sum {
                 return Err(format!(
                     "provides checksum mismatch in {}",
@@ -1350,7 +1366,7 @@ mod tests {
         let good = fs::read(&file).unwrap();
         let head = u64::from_be_bytes(good[12..20].try_into().unwrap()) as usize;
         let mut rng = Rng::new(16);
-        let (mut loaded, mut skipped) = (0, 0);
+        let (mut loaded, mut forged) = (0, 0);
         for case in 0..3_000 {
             let mut bad = good.clone();
             // same length: the head stays where the preamble says
@@ -1374,16 +1390,13 @@ mod tests {
                 continue;
             }
             loaded += 1;
-            // A section length larger than the file is allocated before
-            // it is read (`Store::ldso` and `Store::provides`): a forged
-            // 2^40 or 2^64 aborts the process. Not exercised here; see
-            // the report of the robustness work.
+            // section lengths up to 2^64 included: refused before any
+            // allocation, never an abort
             let too_long = |len: u64| len > bad.len() as u64;
-            let ldso_ok = !matches!(s.ldso_src, LdsoSrc::File { len, .. } if too_long(len));
-            let prov_ok = !s.prov_src.is_some_and(|sec| too_long(sec.len));
-            if !(ldso_ok && prov_ok) {
-                skipped += 1;
-                continue;
+            if matches!(s.ldso_src, LdsoSrc::File { len, .. } if too_long(len))
+                || s.prov_src.is_some_and(|sec| too_long(sec.len))
+            {
+                forged += 1;
             }
             let _ = served(&s);
             for n in ["a.b.core", "c.d", "e", ""] {
@@ -1393,7 +1406,7 @@ mod tests {
             let _ = (s.records(), case);
         }
         assert!(loaded > 100, "{loaded} loaded");
-        assert!(skipped < loaded, "{skipped} of {loaded} skipped");
+        assert!(forged > 0, "no over-long section was tried");
         let _ = fs::remove_dir_all(&dir);
     }
 }
