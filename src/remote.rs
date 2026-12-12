@@ -102,6 +102,7 @@ thread_local! {
 /// happened (whatever `f` returned is then meaningless: run it again
 /// normally), else what `f` returned. Nothing is cached as failed because
 /// of it.
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
 pub(crate) fn local_only<R>(f: impl FnOnce() -> R) -> Option<R> {
     struct Reset;
     impl Drop for Reset {

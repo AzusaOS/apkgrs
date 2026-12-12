@@ -711,12 +711,28 @@ impl Server {
         IN_WORKER.set(true);
         let mut buf = vec![0u8; BUF_SIZE];
         loop {
+            // requests queued for a worker first (see `pool`)
+            let job = self.pool.lock_or_recover().next_job();
+            if let Some(job) = job {
+                if job.spawn {
+                    self.spawn_worker();
+                }
+                match InHeader::parse(&job.req) {
+                    Some(h) => self.serve(job.class, &h, &job.req),
+                    // parsed before it was queued: never happens
+                    None => {
+                        self.inflight.fetch_sub(1, Ordering::SeqCst);
+                        self.pool.lock_or_recover().finish(job.class, job.uid);
+                    }
+                }
+                continue;
+            }
             if !self.take_reader(extra) {
                 return;
             }
             // Read until a request needs this worker; requests answered
             // at once (forgets, interrupts) or queued keep it reading.
-            let (n, h) = loop {
+            let (n, h, class) = loop {
                 let n = match self.read_request(&mut buf, extra) {
                     Fetched::Got(n) => n,
                     Fetched::Again => continue,
@@ -773,34 +789,88 @@ impl Server {
                     }
                     _ => {}
                 }
+                let class = self.classify(&h, &buf[abi::IN_HEADER_LEN.min(n)..n]);
                 let mut p = self.pool.lock_or_recover();
-                match p.admit(h.uid, &buf[..n]) {
+                match p.admit(class, h.uid, &buf[..n]) {
                     pool::Admit::Run { spawn } => {
                         self.release_reader(p);
                         if spawn {
                             self.spawn_worker();
                         }
-                        break (n, h);
+                        break (n, h, class);
                     }
                     // this uid has its share of workers: the request waits
                     // for one of them, and this worker reads on
                     pool::Admit::Queued => continue,
                 }
             };
-            self.answer(&h, &buf[..n]);
-            // then the requests of the same uid queued meanwhile
-            let mut next = self.pool.lock_or_recover().finish(h.uid);
-            while let Some(req) = next {
-                // parsed before it was queued, so never `None`
-                match InHeader::parse(&req) {
-                    Some(qh) => self.answer(&qh, &req),
-                    None => {
-                        self.inflight.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                next = self.pool.lock_or_recover().finish(h.uid);
-            }
+            self.serve(class, &h, &buf[..n]);
         }
+    }
+
+    /// The class of a request just read (see [`pool`]), without waiting
+    /// for anything. Everything is first tried as local (in local-only
+    /// mode when possible, see `serve`), but a name with the
+    /// suffix of a platform whose database is not loaded yet: loading it
+    /// goes through the network outside of local-only mode's reach.
+    fn classify(&self, h: &InHeader, body: &[u8]) -> pool::Class {
+        if h.opcode == abi::LOOKUP
+            && h.nodeid == db::ROOT_INO
+            && let Ok(name) = std::str::from_utf8(cstr(body))
+            && let Some((_, ao)) = crate::ArchOs::split_suffix(name)
+            && ao != self.db.archos()
+            && !self.db.subs().contains(&ao)
+        {
+            return pool::Class::Remote;
+        }
+        pool::Class::Local
+    }
+
+    /// Whether `opcode` is answered in local-only mode first: those whose
+    /// network use all goes through package files, where local-only mode
+    /// gives up without remembering anything as failed. The others (ioctl
+    /// queries may load databases) are answered as they come.
+    fn local_first(opcode: u32) -> bool {
+        matches!(
+            opcode,
+            abi::LOOKUP
+                | abi::GETATTR
+                | abi::READLINK
+                | abi::OPEN
+                | abi::READ
+                | abi::OPENDIR
+                | abi::READDIR
+                | abi::READDIRPLUS
+                | abi::ACCESS
+        )
+    }
+
+    /// Answer `req` (header `h`, admitted to the `class` share), then
+    /// give the worker back to the pool. A local request is answered in
+    /// local-only mode: if it needs the network, it is deferred to the
+    /// remote share instead (still counted in `inflight`).
+    fn serve(&self, class: pool::Class, h: &InHeader, req: &[u8]) {
+        if class == pool::Class::Local && Self::local_first(h.opcode) {
+            match crate::remote::local_only(|| self.reply(h, req)) {
+                Some(reply) => self.deliver(h, reply),
+                None => {
+                    let admit = self.pool.lock_or_recover().defer(h.uid, req);
+                    match admit {
+                        pool::Admit::Queued => {}
+                        pool::Admit::Run { .. } => {
+                            self.answer(h, req);
+                            self.pool
+                                .lock_or_recover()
+                                .finish(pool::Class::Remote, h.uid);
+                        }
+                    }
+                    return;
+                }
+            }
+        } else {
+            self.answer(h, req);
+        }
+        self.pool.lock_or_recover().finish(class, h.uid);
     }
 
     /// INTERRUPT: a request still queued is answered `EINTR` at once and
@@ -819,20 +889,29 @@ impl Server {
 
     /// Answer the request `req` (header included) and count it answered.
     fn answer(&self, h: &InHeader, req: &[u8]) {
+        let reply = self.reply(h, req);
+        self.deliver(h, reply);
+    }
+
+    /// The reply to the request `req` (header included).
+    fn reply(&self, h: &InHeader, req: &[u8]) -> Option<Vec<u8>> {
         let body = &req[abi::IN_HEADER_LEN.min(req.len())..];
         // A panic while answering (a bug, a package that trips the
         // squashfs reader) must still answer: the caller would otherwise
         // wait forever, unkillable. The worker goes on serving.
-        let reply =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(h, body)))
-                .unwrap_or_else(|_| {
-                    crate::log!(
-                        "apkgfs: request {} on inode {} panicked, answered EIO",
-                        h.opcode,
-                        h.nodeid
-                    );
-                    Self::err(h, EIO)
-                });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(h, body)))
+            .unwrap_or_else(|_| {
+                crate::log!(
+                    "apkgfs: request {} on inode {} panicked, answered EIO",
+                    h.opcode,
+                    h.nodeid
+                );
+                Self::err(h, EIO)
+            })
+    }
+
+    /// Send `reply` to the request `h` (if any) and count it answered.
+    fn deliver(&self, h: &InHeader, reply: Option<Vec<u8>>) {
         if let Some(reply) = reply {
             self.send(&reply);
             if h.opcode == abi::READ {
@@ -1339,27 +1418,128 @@ enum Fetched {
 /// Requests that wait for the network (a package block or hash table not
 /// in the cache, a database download) hold a worker for up to tens of
 /// seconds, so workers are added while every one is busy, up to `max`.
-/// A single uid may occupy at most `uid_cap` (3/4) of them: further
-/// requests of that uid are queued and answered by its own workers as
-/// they finish, so the last quarter stays free for everyone else.
-/// Queued requests are bounded in number and bytes; past that they are
-/// answered at once, over the cap, rather than refused (the workers stay
-/// bounded by `max`).
+///
+/// Requests are of two classes. A local one is first tried in local-only
+/// mode (see [`crate::remote::local_only`]): most are answered from the
+/// cache at once. One that turns out to need the network is deferred: it
+/// becomes a remote request, queued and answered again where waiting is
+/// fine. Remote requests have their own share of the workers, at most
+/// `remote_cap` (half of `max`), a single uid at most `remote_uid_cap`
+/// (3/4 of that) of them: however many requests wait for downloads, half
+/// of the workers stay for requests answered from the cache, those of the
+/// same uid included.
+///
+/// A single uid may also occupy at most `uid_cap` (3/4) of the workers
+/// with local requests: further requests of that uid are queued, so the
+/// last quarter stays free for everyone else.
+///
+/// Queued requests (of both classes) are bounded in number and bytes;
+/// past that they are answered at once, over the caps, rather than
+/// refused (the workers stay bounded by `max`). A worker that finishes a
+/// request takes the next runnable queued one, local ones first, before
+/// reading new requests: every queued request becomes runnable when a
+/// worker of its class and uid finishes, and that worker takes it (or
+/// another one runnable).
 mod pool {
     use std::collections::{HashMap, VecDeque};
 
-    /// Most requests waiting for a worker of their uid.
+    /// Most requests waiting for a worker.
     const MAX_QUEUED: usize = 4096;
     /// Most bytes of requests waiting.
     const MAX_QUEUED_BYTES: usize = 16 << 20;
+
+    /// Kind of request, for the worker shares.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Class {
+        /// Expected to be answered from local data.
+        Local,
+        /// May wait for the network.
+        Remote,
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     pub enum Admit {
         /// Answer it now; `spawn`: start a worker (already counted), as
         /// none is left to read requests.
         Run { spawn: bool },
-        /// Queued (copied): it is returned by [`Pool::finish`] later.
+        /// Queued (copied): it is returned by [`Pool::next_job`] later.
         Queued,
+    }
+
+    /// A queued request a worker took (see [`Pool::next_job`]).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Job {
+        pub class: Class,
+        pub uid: u32,
+        pub req: Vec<u8>,
+        /// Start a worker (already counted), as none is left to read
+        /// requests.
+        pub spawn: bool,
+    }
+
+    /// Requests of one class: being answered and waiting, by uid.
+    #[derive(Debug, Default)]
+    struct Share {
+        busy: HashMap<u32, usize>,
+        total: usize,
+        queue: HashMap<u32, VecDeque<Vec<u8>>>,
+    }
+
+    impl Share {
+        fn busy(&self, uid: u32) -> usize {
+            self.busy.get(&uid).copied().unwrap_or(0)
+        }
+
+        fn start(&mut self, uid: u32) {
+            *self.busy.entry(uid).or_insert(0) += 1;
+            self.total += 1;
+        }
+
+        fn end(&mut self, uid: u32) {
+            if let Some(b) = self.busy.get_mut(&uid) {
+                *b -= 1;
+                if *b == 0 {
+                    self.busy.remove(&uid);
+                }
+                self.total -= 1;
+            }
+        }
+
+        /// The next queued request of a uid below `uid_cap`, if `total`
+        /// is below `cap`: of the uid with the fewest requests being
+        /// answered, so uids share fairly.
+        fn pop(&mut self, cap: usize, uid_cap: usize) -> Option<(u32, Vec<u8>)> {
+            if self.total >= cap {
+                return None;
+            }
+            let uid = self
+                .queue
+                .keys()
+                .map(|&uid| (self.busy(uid), uid))
+                .filter(|&(busy, _)| busy < uid_cap)
+                .min()?
+                .1;
+            let q = self.queue.get_mut(&uid)?;
+            let req = q.pop_front()?;
+            if q.is_empty() {
+                self.queue.remove(&uid);
+            }
+            Some((uid, req))
+        }
+
+        fn cancel(&mut self, unique: u64) -> Option<Vec<u8>> {
+            let (uid, i) = self.queue.iter().find_map(|(uid, q)| {
+                q.iter()
+                    .position(|r| super::u64_at(r, 8) == Some(unique))
+                    .map(|i| (*uid, i))
+            })?;
+            let q = self.queue.get_mut(&uid)?;
+            let req = q.remove(i)?;
+            if q.is_empty() {
+                self.queue.remove(&uid);
+            }
+            Some(req)
+        }
     }
 
     #[derive(Debug)]
@@ -1368,6 +1548,8 @@ mod pool {
         base: usize,
         max: usize,
         uid_cap: usize,
+        remote_cap: usize,
+        remote_uid_cap: usize,
         threads: usize,
         /// Workers not answering a request.
         idle: usize,
@@ -1375,9 +1557,8 @@ mod pool {
         pub reading: bool,
         /// Idle workers waiting to read.
         pub waiting: usize,
-        /// Requests being answered, by uid.
-        busy: HashMap<u32, usize>,
-        queue: HashMap<u32, VecDeque<Vec<u8>>>,
+        local: Share,
+        remote: Share,
         queued: usize,
         queued_bytes: usize,
     }
@@ -1385,16 +1566,19 @@ mod pool {
     impl Pool {
         pub fn new(base: usize, max: usize) -> Pool {
             let max = max.max(base).max(1);
+            let remote_cap = (max / 2).max(1);
             Pool {
                 base,
                 max,
                 uid_cap: (max * 3 / 4).max(1),
+                remote_cap,
+                remote_uid_cap: (remote_cap * 3 / 4).max(1),
                 threads: base,
                 idle: base,
                 reading: false,
                 waiting: 0,
-                busy: HashMap::new(),
-                queue: HashMap::new(),
+                local: Share::default(),
+                remote: Share::default(),
                 queued: 0,
                 queued_bytes: 0,
             }
@@ -1417,65 +1601,103 @@ mod pool {
             self.idle -= 1;
         }
 
-        /// An idle worker read `req`, a request of `uid`: answer it now, or
-        /// queue it if the uid has its share of workers busy.
-        pub fn admit(&mut self, uid: u32, req: &[u8]) -> Admit {
-            let busy = self.busy.entry(uid).or_insert(0);
-            if *busy >= self.uid_cap
-                && self.queued < MAX_QUEUED
-                && self.queued_bytes + req.len() <= MAX_QUEUED_BYTES
-            {
-                self.queue.entry(uid).or_default().push_back(req.to_vec());
-                self.queued += 1;
-                self.queued_bytes += req.len();
-                return Admit::Queued;
+        /// The share of `class`, and its caps (total, per uid).
+        fn share(&mut self, class: Class) -> (&mut Share, usize, usize) {
+            match class {
+                Class::Local => (&mut self.local, usize::MAX, self.uid_cap),
+                Class::Remote => (&mut self.remote, self.remote_cap, self.remote_uid_cap),
             }
-            *busy += 1;
+        }
+
+        /// Whether `req` may be queued (within the bounds).
+        fn can_queue(&self, req: &[u8]) -> bool {
+            self.queued < MAX_QUEUED && self.queued_bytes + req.len() <= MAX_QUEUED_BYTES
+        }
+
+        fn push(&mut self, class: Class, uid: u32, req: &[u8]) {
+            self.queued += 1;
+            self.queued_bytes += req.len();
+            let (share, _, _) = self.share(class);
+            share.queue.entry(uid).or_default().push_back(req.to_vec());
+        }
+
+        /// An idle worker starts a request: whether to start another.
+        fn take_worker(&mut self) -> bool {
             self.idle -= 1;
             let spawn = self.idle == 0 && self.threads < self.max;
             if spawn {
                 self.threads += 1;
                 self.idle += 1;
             }
-            Admit::Run { spawn }
+            spawn
         }
 
-        /// A worker answered a request of `uid`: it takes the next queued
-        /// request of that uid, if any, else becomes idle.
-        pub fn finish(&mut self, uid: u32) -> Option<Vec<u8>> {
-            if let Some(q) = self.queue.get_mut(&uid)
-                && let Some(req) = q.pop_front()
-            {
-                if q.is_empty() {
-                    self.queue.remove(&uid);
-                }
-                self.queued -= 1;
-                self.queued_bytes -= req.len();
-                // same uid: its busy count is unchanged
-                return Some(req);
+        /// An idle worker read `req`, a request of `uid` and `class`:
+        /// answer it now, or queue it if its share is used up.
+        pub fn admit(&mut self, class: Class, uid: u32, req: &[u8]) -> Admit {
+            let (share, cap, uid_cap) = self.share(class);
+            let full = share.total >= cap || share.busy(uid) >= uid_cap;
+            if full && self.can_queue(req) {
+                self.push(class, uid, req);
+                return Admit::Queued;
             }
-            if let Some(b) = self.busy.get_mut(&uid) {
-                *b -= 1;
-                if *b == 0 {
-                    self.busy.remove(&uid);
-                }
+            self.share(class).0.start(uid);
+            Admit::Run {
+                spawn: self.take_worker(),
             }
+        }
+
+        /// A worker answered a request of `uid` and `class`: it is idle.
+        pub fn finish(&mut self, class: Class, uid: u32) {
+            self.share(class).0.end(uid);
             self.idle += 1;
-            None
+        }
+
+        /// A worker answering the local request `req` of `uid` found it
+        /// needs the network: it becomes a remote request, queued (the
+        /// worker is idle), or answered now by this worker if the queue is
+        /// full (`Run`, never with `spawn`).
+        pub fn defer(&mut self, uid: u32, req: &[u8]) -> Admit {
+            self.local.end(uid);
+            if self.can_queue(req) {
+                self.push(Class::Remote, uid, req);
+                self.idle += 1;
+                return Admit::Queued;
+            }
+            self.remote.start(uid);
+            Admit::Run { spawn: false }
+        }
+
+        /// For an idle worker: the next queued request that its share
+        /// lets run, local ones first.
+        pub fn next_job(&mut self) -> Option<Job> {
+            if self.queued == 0 {
+                return None;
+            }
+            let (class, (uid, req)) = match self.local.pop(usize::MAX, self.uid_cap) {
+                Some(j) => (Class::Local, j),
+                None => (
+                    Class::Remote,
+                    self.remote.pop(self.remote_cap, self.remote_uid_cap)?,
+                ),
+            };
+            self.queued -= 1;
+            self.queued_bytes -= req.len();
+            self.share(class).0.start(uid);
+            Some(Job {
+                class,
+                uid,
+                req,
+                spawn: self.take_worker(),
+            })
         }
 
         /// Remove the queued request `unique` (interrupted), if queued.
         pub fn cancel(&mut self, unique: u64) -> Option<Vec<u8>> {
-            let (uid, i) = self.queue.iter().find_map(|(uid, q)| {
-                q.iter()
-                    .position(|r| super::u64_at(r, 8) == Some(unique))
-                    .map(|i| (*uid, i))
-            })?;
-            let q = self.queue.get_mut(&uid)?;
-            let req = q.remove(i)?;
-            if q.is_empty() {
-                self.queue.remove(&uid);
-            }
+            let req = self
+                .local
+                .cancel(unique)
+                .or_else(|| self.remote.cancel(unique))?;
             self.queued -= 1;
             self.queued_bytes -= req.len();
             Some(req)
@@ -1492,20 +1714,32 @@ mod pool {
             r
         }
 
+        fn job(class: Class, uid: u32, unique: u64) -> Option<Job> {
+            Some(Job {
+                class,
+                uid,
+                req: req(unique),
+                spawn: false,
+            })
+        }
+
+        use Class::{Local, Remote};
+
         #[test]
         fn grows_when_every_worker_is_busy() {
             let mut p = Pool::new(2, 4);
-            assert_eq!(p.admit(1, &req(1)), Admit::Run { spawn: false });
+            assert_eq!(p.admit(Local, 1, &req(1)), Admit::Run { spawn: false });
             // the last idle worker takes a request: one more is started
-            assert_eq!(p.admit(2, &req(2)), Admit::Run { spawn: true });
+            assert_eq!(p.admit(Local, 2, &req(2)), Admit::Run { spawn: true });
             assert_eq!(p.threads(), 3);
-            assert_eq!(p.admit(3, &req(3)), Admit::Run { spawn: true });
+            assert_eq!(p.admit(Local, 3, &req(3)), Admit::Run { spawn: true });
             assert_eq!(p.threads(), 4);
             // at the cap: no more workers
-            assert_eq!(p.admit(4, &req(4)), Admit::Run { spawn: false });
+            assert_eq!(p.admit(Local, 4, &req(4)), Admit::Run { spawn: false });
             assert_eq!(p.threads(), 4);
             for uid in 1..=3 {
-                assert_eq!(p.finish(uid), None);
+                p.finish(Local, uid);
+                assert_eq!(p.next_job(), None);
             }
             // the extra workers may leave, the base ones stay
             assert!(p.can_shrink());
@@ -1514,17 +1748,18 @@ mod pool {
             p.exit();
             assert!(!p.can_shrink());
             assert_eq!((p.threads(), p.idle), (2, 1));
-            assert_eq!(p.finish(4), None);
-            assert!(p.busy.is_empty());
+            p.finish(Local, 4);
+            assert!(p.local.busy.is_empty());
+            assert_eq!(p.local.total, 0);
         }
 
         #[test]
         fn the_last_idle_worker_stays() {
             let mut p = Pool::new(1, 3);
-            assert_eq!(p.admit(1, &req(1)), Admit::Run { spawn: true });
+            assert_eq!(p.admit(Local, 1, &req(1)), Admit::Run { spawn: true });
             // the extra worker is the only one left to read requests
             assert!(!p.can_shrink());
-            assert_eq!(p.finish(1), None);
+            p.finish(Local, 1);
             assert!(p.can_shrink());
         }
 
@@ -1533,51 +1768,129 @@ mod pool {
             let mut p = Pool::new(8, 8);
             assert_eq!(p.uid_cap, 6);
             for i in 0..6 {
-                assert!(matches!(p.admit(1000, &req(i)), Admit::Run { .. }));
+                assert!(matches!(p.admit(Local, 1000, &req(i)), Admit::Run { .. }));
             }
             // the uid's next requests wait, other uids still get workers
-            assert_eq!(p.admit(1000, &req(6)), Admit::Queued);
-            assert_eq!(p.admit(1000, &req(7)), Admit::Queued);
-            assert!(matches!(p.admit(0, &req(8)), Admit::Run { .. }));
-            assert!(matches!(p.admit(1001, &req(9)), Admit::Run { .. }));
+            assert_eq!(p.admit(Local, 1000, &req(6)), Admit::Queued);
+            assert_eq!(p.admit(Local, 1000, &req(7)), Admit::Queued);
+            assert!(matches!(p.admit(Local, 0, &req(8)), Admit::Run { .. }));
+            assert!(matches!(p.admit(Local, 1001, &req(9)), Admit::Run { .. }));
             assert_eq!(p.idle, 0);
+            // another uid finishing leaves the queue alone: uid 1000 is
+            // still at its cap
+            p.finish(Local, 0);
+            assert_eq!(p.next_job(), None);
             // a worker of uid 1000 finishing takes its queued requests, in order
-            assert_eq!(p.finish(1000), Some(req(6)));
-            assert_eq!(p.finish(1000), Some(req(7)));
-            assert_eq!(p.finish(1000), None);
-            assert_eq!(p.idle, 1);
+            p.finish(Local, 1000);
+            assert_eq!(p.next_job(), job(Local, 1000, 6));
+            p.finish(Local, 1000);
+            assert_eq!(p.next_job(), job(Local, 1000, 7));
+            p.finish(Local, 1000);
+            assert_eq!(p.next_job(), None);
+            assert_eq!(p.idle, 2);
             assert_eq!((p.queued, p.queued_bytes), (0, 0));
-            assert!(p.queue.is_empty());
+            assert!(p.local.queue.is_empty());
         }
 
         #[test]
         fn queue_is_bounded() {
             let mut p = Pool::new(2, 2);
-            assert!(matches!(p.admit(5, &req(0)), Admit::Run { .. }));
+            assert!(matches!(p.admit(Local, 5, &req(0)), Admit::Run { .. }));
             for i in 1..=MAX_QUEUED as u64 {
-                assert_eq!(p.admit(5, &req(i)), Admit::Queued);
+                assert_eq!(p.admit(Local, 5, &req(i)), Admit::Queued);
             }
             // full: answered at once, over the cap
-            assert_eq!(p.admit(5, &req(99999)), Admit::Run { spawn: false });
-            assert_eq!(p.busy[&5], 2);
+            assert_eq!(p.admit(Local, 5, &req(99999)), Admit::Run { spawn: false });
+            assert_eq!(p.local.busy[&5], 2);
+            // a deferred request too, as a remote one
+            assert_eq!(p.defer(5, &req(99999)), Admit::Run { spawn: false });
+            assert_eq!((p.local.busy[&5], p.remote.busy[&5]), (1, 1));
             let big = vec![0u8; MAX_QUEUED_BYTES + 1];
             let mut p = Pool::new(2, 2);
-            assert!(matches!(p.admit(5, &req(0)), Admit::Run { .. }));
-            assert!(matches!(p.admit(5, &big), Admit::Run { .. }));
+            assert!(matches!(p.admit(Local, 5, &req(0)), Admit::Run { .. }));
+            assert!(matches!(p.admit(Local, 5, &big), Admit::Run { .. }));
         }
 
         #[test]
         fn interrupted_requests_leave_the_queue() {
             let mut p = Pool::new(1, 1);
-            assert!(matches!(p.admit(7, &req(1)), Admit::Run { .. }));
-            assert_eq!(p.admit(7, &req(2)), Admit::Queued);
-            assert_eq!(p.admit(7, &req(3)), Admit::Queued);
+            assert!(matches!(p.admit(Local, 7, &req(1)), Admit::Run { .. }));
+            assert_eq!(p.admit(Local, 7, &req(2)), Admit::Queued);
+            assert_eq!(p.admit(Local, 7, &req(3)), Admit::Queued);
             assert_eq!(p.cancel(1), None); // being answered, not queued
             assert_eq!(p.cancel(2), Some(req(2)));
             assert_eq!(p.cancel(2), None);
-            assert_eq!(p.finish(7), Some(req(3)));
-            assert_eq!(p.finish(7), None);
+            // deferred requests can be interrupted too
+            assert_eq!(p.defer(7, &req(1)), Admit::Queued);
+            assert_eq!(p.cancel(1), Some(req(1)));
+            assert_eq!(p.next_job(), job(Local, 7, 3));
+            p.finish(Local, 7);
+            assert_eq!(p.next_job(), None);
             assert_eq!((p.queued, p.queued_bytes, p.idle), (0, 0, 1));
+        }
+
+        /// Requests waiting for downloads hold at most half of the
+        /// workers: the same uid's local requests still run.
+        #[test]
+        fn local_requests_run_while_remote_ones_wait() {
+            let mut p = Pool::new(4, 16);
+            assert_eq!((p.remote_cap, p.remote_uid_cap), (8, 6));
+            // uid 0 reads 40 files not in the cache: each is tried
+            // locally, deferred, and taken by a worker as a remote request
+            let mut running = 0;
+            for i in 0..40 {
+                assert!(matches!(p.admit(Local, 0, &req(i)), Admit::Run { .. }));
+                assert_eq!(p.defer(0, &req(i)), Admit::Queued);
+                if let Some(j) = p.next_job() {
+                    assert_eq!((j.class, j.uid), (Remote, 0));
+                    running += 1;
+                }
+            }
+            // 6 of them wait for the network, the others are queued
+            assert_eq!((running, p.remote.total), (6, 6));
+            assert_eq!(p.queued, 34);
+            // its cached reads still get workers, many at once
+            for i in 100..110 {
+                assert!(matches!(p.admit(Local, 0, &req(i)), Admit::Run { .. }));
+            }
+            assert!(p.threads() <= 16);
+            for _ in 100..110 {
+                p.finish(Local, 0);
+                // nothing else runnable: the remote share of uid 0 is full
+                assert_eq!(p.next_job(), None);
+            }
+            // another uid's remote requests get the rest of the share
+            for i in 200..202 {
+                assert!(matches!(p.admit(Remote, 1, &req(i)), Admit::Run { .. }));
+            }
+            assert_eq!(p.admit(Remote, 1, &req(202)), Admit::Queued);
+            assert_eq!(p.remote.total, 8);
+            // a download done: the uid with the fewest running goes first
+            p.finish(Remote, 0);
+            assert_eq!(p.next_job(), job(Remote, 1, 202));
+            p.finish(Remote, 0);
+            assert_eq!(p.next_job(), job(Remote, 0, 6));
+        }
+
+        #[test]
+        fn local_jobs_come_first() {
+            let mut p = Pool::new(2, 2);
+            // uid cap of 1: the second local request of uid 3 is queued
+            assert_eq!(p.uid_cap, 1);
+            assert!(matches!(p.admit(Local, 3, &req(1)), Admit::Run { .. }));
+            assert_eq!(p.admit(Local, 3, &req(2)), Admit::Queued);
+            // the first one needs the network: deferred, and the worker
+            // answers the queued local request first
+            assert_eq!(p.defer(3, &req(1)), Admit::Queued);
+            assert_eq!(p.next_job(), job(Local, 3, 2));
+            p.finish(Local, 3);
+            assert_eq!(p.next_job(), job(Remote, 3, 1));
+            p.finish(Remote, 3);
+            assert_eq!(p.next_job(), None);
+            assert_eq!(
+                (p.idle, p.queued, p.local.total, p.remote.total),
+                (2, 0, 0, 0)
+            );
         }
     }
 }
