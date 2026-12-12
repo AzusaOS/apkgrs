@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An install script, published on GitHub Pages:
+  `curl -fsSL https://azusaos.github.io/apkgrs/install.sh | sh` installs
+  the latest daemon and starts it as a systemd or OpenRC service.
+
 ## [0.0.10](https://github.com/AzusaOS/apkgrs/compare/v0.0.9...v0.0.10) - 2026-12-10
 
 ### Other

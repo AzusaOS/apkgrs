@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>apkg: AzusaOS package manager</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; color: #222; }
+  pre { background: #f4f4f4; padding: .8rem 1rem; border-radius: 6px; overflow-x: auto; }
+  code { font-family: ui-monospace, monospace; }
+  @media (prefers-color-scheme: dark) { body { background: #161616; color: #ddd; } pre { background: #262626; } a { color: #8ab4f8; } }
+</style>
+</head>
+<body>
+<h1>apkg</h1>
+<p>The AzusaOS package manager: mounts the package database on <code>/pkg/main</code> through FUSE.
+Static, libc-free binaries for x86_64, aarch64, i686 and armv7 Linux.</p>
+<h2>Install</h2>
+<pre><code>curl -fsSL https://azusaos.github.io/apkgrs/install.sh | sh</code></pre>
+<p>It downloads the latest release, installs it as <code>/usr/local/sbin/apkg</code> (through sudo when not root)
+and starts it as a systemd or OpenRC service. Running it again upgrades in place without unmounting.
+<a href="install.sh">Read the script</a> first if you prefer.</p>
+<pre><code>$ /pkg/main/dev-lang.python.core/bin/python3 --version</code></pre>
+<p>Source, options and documentation: <a href="https://github.com/AzusaOS/apkgrs">github.com/AzusaOS/apkgrs</a>.</p>
+</body>
+</html>

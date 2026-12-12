@@ -29,6 +29,20 @@ libfuse. Release binaries (x86_64, aarch64, i686 and armv7) are built for
 the libc-free fullrust targets, so they run on any Linux kernel with nothing
 else installed.
 
+## Installing
+
+```console
+$ curl -fsSL https://azusaos.github.io/apkgrs/install.sh | sh
+```
+
+The [script](site/install.sh) downloads the latest release for the machine's
+architecture and installs it as `/usr/local/sbin/apkg`, through `sudo` (or
+`doas`) when not run as root. On systemd it installs and starts
+`apkg.service`; on OpenRC, `/etc/init.d/apkg`. Running it again upgrades: a
+running daemon is restarted in place (`SIGUSR2`), so `/pkg/main` stays
+mounted. `APKG_VERSION=v0.0.10` picks a release, `APKG_BIN` the install path,
+and `APKG_NO_SERVICE=1` skips the service.
+
 ## Using the daemon
 
 ```console
