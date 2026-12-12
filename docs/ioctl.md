@@ -191,7 +191,7 @@ order:
 
 | key | value |
 |-----|-------|
-| `version` | the daemon's version, e.g. `0.0.13` |
+| `version` | the daemon's version, e.g. `0.1.0` |
 | `build` | its build date tag, `YYYYMMDDhhmmss` UTC (the self-updater compares it with `azusa.apkg.core`'s) |
 | `platform` | the host platform, the primary database's: `linux.amd64` |
 | `database` | the database name: `main` |

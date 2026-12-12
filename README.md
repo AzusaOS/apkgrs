@@ -42,7 +42,7 @@ architecture and installs it as `/usr/local/sbin/apkg`, through `sudo` (or
 `doas`) when not run as root. On systemd it installs and starts
 `apkg.service`; on OpenRC, `/etc/init.d/apkg`. Running it again upgrades: a
 running daemon is restarted in place (`SIGUSR2`), so `/pkg/main` stays
-mounted. `APKG_VERSION=v0.0.10` picks a release, `APKG_BIN` the install path,
+mounted. `APKG_VERSION=v0.1.0` picks a release, `APKG_BIN` the install path,
 and `APKG_NO_SERVICE=1` skips the service.
 
 ## Using the daemon
@@ -138,7 +138,7 @@ $ apkg-ctl packages dev-lang.python   # packages, current versions (-a: all)
 $ apkg-ctl databases                  # loaded databases and their versions
 linux.amd64	main	20261212093000	13746	primary
 $ apkg-ctl status                     # the daemon's version, build and state
-version	0.0.13
+version	0.1.0
 build	20261213010000
 ...
 ```
@@ -219,7 +219,7 @@ locally instead.
 
 ```toml
 [dependencies]
-apkg = "0.0"
+apkg = "0.1"
 ```
 
 ```rust,no_run

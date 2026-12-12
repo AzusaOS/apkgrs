@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "apkg"
-version = "0.0.13"
+version = "0.1.0"
 dependencies = [
  "fstool",
  "oscall",

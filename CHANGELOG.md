@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0](https://github.com/AzusaOS/apkgrs/compare/v0.0.13...v0.1.0) - 2026-12-13
+
+No changes since 0.0.13: the first 0.x minor release. From here on, a
+release that keeps the public API compatible bumps the patch version
+(0.1.x), and a breaking one the minor version (0.2.0).
+
 ## [0.0.13](https://github.com/AzusaOS/apkgrs/compare/v0.0.12...v0.0.13) - 2026-12-12
 
 ### Other
