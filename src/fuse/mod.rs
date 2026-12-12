@@ -1392,9 +1392,11 @@ mod pool {
             self.threads
         }
 
-        /// Whether an idle worker may leave.
+        /// Whether an idle worker may leave: one started beyond the base
+        /// count, and not the last idle one (it would leave nobody to read
+        /// requests while the others wait for downloads).
         pub fn can_shrink(&self) -> bool {
-            self.threads > self.base
+            self.threads > self.base && self.idle > 1
         }
 
         /// An idle worker leaves (or failed to start).
@@ -1490,16 +1492,28 @@ mod pool {
             // at the cap: no more workers
             assert_eq!(p.admit(4, &req(4)), Admit::Run { spawn: false });
             assert_eq!(p.threads(), 4);
-            for uid in 1..=4 {
+            for uid in 1..=3 {
                 assert_eq!(p.finish(uid), None);
             }
             // the extra workers may leave, the base ones stay
             assert!(p.can_shrink());
             p.exit();
+            assert!(p.can_shrink());
             p.exit();
             assert!(!p.can_shrink());
-            assert_eq!((p.threads(), p.idle), (2, 2));
+            assert_eq!((p.threads(), p.idle), (2, 1));
+            assert_eq!(p.finish(4), None);
             assert!(p.busy.is_empty());
+        }
+
+        #[test]
+        fn the_last_idle_worker_stays() {
+            let mut p = Pool::new(1, 3);
+            assert_eq!(p.admit(1, &req(1)), Admit::Run { spawn: true });
+            // the extra worker is the only one left to read requests
+            assert!(!p.can_shrink());
+            assert_eq!(p.finish(1), None);
+            assert!(p.can_shrink());
         }
 
         #[test]
