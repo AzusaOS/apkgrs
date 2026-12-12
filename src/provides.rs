@@ -209,7 +209,12 @@ impl Table {
     /// in strictly increasing order, `records` packages being known.
     pub(crate) fn decode(count: u32, raw: Vec<u8>, records: usize) -> Result<Table> {
         let bad = |what: &str| Error::Format(format!("provides section: {what}"));
-        let mut offs = Vec::with_capacity(count as usize);
+        // `count` comes from the local index, which whoever owns the data
+        // directory can rewrite (checksum included): reserve no more than
+        // the paths the bytes can hold (3 bytes at least each), so that a
+        // forged count fails at the end of the data instead of asking for
+        // gigabytes first
+        let mut offs = Vec::with_capacity((count as usize).min(raw.len() / 3));
         let mut c = Cursor::new(&raw);
         let mut prev: &[u8] = &[];
         for i in 0..count {
@@ -682,6 +687,7 @@ pub(crate) fn serve(
     if query.len() > MAX_PATH || after.len() > MAX_PATH {
         return Err(EINVAL);
     }
+
     // the database asked: loaded (and downloaded) on first use
     let archos = if platform.is_empty() {
         db.archos()
@@ -738,7 +744,9 @@ pub(crate) fn serve(
         }
         _ => return Err(ENOTTY),
     };
-    if more && reply.count() == 0 {
+    // nothing fit, or not even the reply header (which must not be written
+    // past the caller's buffer)
+    if (more && reply.count() == 0) || cap < REPLY_HEAD {
         return Err(ERANGE);
     }
     Ok(reply.finish(more))
@@ -920,6 +928,103 @@ pub fn default_platforms() -> Vec<crate::ArchOs> {
     v
 }
 
+/// A small deterministic PRNG and input generators for the randomized
+/// robustness tests (no dependency: a fixed seed reproduces a failure).
+#[cfg(test)]
+pub(crate) mod fuzz {
+    /// xorshift64*: fast, and good enough to vary test inputs.
+    pub(crate) struct Rng(u64);
+
+    impl Rng {
+        pub(crate) fn new(seed: u64) -> Rng {
+            Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+        }
+
+        pub(crate) fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// A number in `0..n` (`n` > 0).
+        pub(crate) fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        /// True one time in `n`.
+        pub(crate) fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        pub(crate) fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+            &xs[self.below(xs.len())]
+        }
+
+        pub(crate) fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+
+        /// A string of up to `max` characters, mostly like a path or a
+        /// package name, with now and then NULs, multi-byte characters,
+        /// dots and slashes in odd places.
+        pub(crate) fn string(&mut self, max: usize) -> String {
+            const PARTS: &[&str] = &[
+                "a", "b", "z", "0", "1", "9", "12", ".", "/", "-", "_", "bin", "lib", "man",
+                "linux", "amd64", "arm64", "386", "any", "darwin", "riscv64", "core", "libs",
+                "python", "é", "日本", "\u{fffd}", "\0", " ", "\n", "%", "&", "=", "?",
+            ];
+            let n = self.below(max + 1);
+            let mut s = String::new();
+            while s.chars().count() < n {
+                s.push_str(self.pick(PARTS));
+            }
+            s
+        }
+
+        /// Damage `buf` a few times: flip, overwrite with a notable value,
+        /// insert, delete, truncate or extend.
+        pub(crate) fn mutate(&mut self, buf: &mut Vec<u8>) {
+            for _ in 0..1 + self.below(4) {
+                let len = buf.len();
+                match self.below(7) {
+                    0 if len > 0 => {
+                        let i = self.below(len);
+                        buf[i] ^= 1 << self.below(8);
+                    }
+                    1 if len > 0 => {
+                        let i = self.below(len);
+                        buf[i] = *self.pick(&[0, 1, 0x7f, 0x80, 0xff, b'.', b'/']);
+                    }
+                    2 if len >= 4 => {
+                        // a forged count or length
+                        let i = self.below(len - 3);
+                        let v: u32 = *self.pick(&[0, 1, 23, 24, 0xffff, u32::MAX, 1 << 31]);
+                        buf[i..i + 4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    3 => {
+                        let i = self.below(len + 1);
+                        let b = self.next() as u8;
+                        buf.insert(i, b);
+                    }
+                    4 if len > 0 => {
+                        let i = self.below(len);
+                        buf.remove(i);
+                    }
+                    5 => buf.truncate(self.below(len + 1)),
+                    _ => {
+                        let more = self.below(16);
+                        let b = self.bytes(more);
+                        buf.extend_from_slice(&b);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,5 +1171,280 @@ mod tests {
         // _IOWR('a', 1, char[4096]) as <asm-generic/ioctl.h> computes it
         assert_eq!(ioc(IOC_PROVIDES, 4096), 0xd000_6101);
         assert_eq!(ioc(IOC_LIST, MAX_BUF) >> 16 & 0x3fff, MAX_BUF as u32);
+    }
+
+    use super::fuzz::Rng;
+    use crate::{Arch, ArchOs, Os};
+    use std::time::{Duration, Instant};
+
+    /// Fails a randomized test that runs much longer than it should: a
+    /// slow path on some input.
+    fn within(start: Instant, what: &str) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{what}: too slow ({:?})",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn random_requests_parse_or_are_refused() {
+        let start = Instant::now();
+        let mut rng = Rng::new(1);
+        for case in 0..20_000 {
+            let flags = rng.next() as u32;
+            let strs: Vec<String> = (0..3).map(|_| rng.string(40).replace('\0', "")).collect();
+            let need = 8 + strs.iter().map(|s| s.len() + 1).sum::<usize>();
+            // too small: refused by the builder
+            assert_eq!(
+                request(flags, &strs[0], &strs[1], &strs[2], need - 1),
+                None,
+                "case {case}"
+            );
+            let size = need + rng.below(64);
+            let req = request(flags, &strs[0], &strs[1], &strs[2], size).unwrap();
+            assert_eq!(req.len(), size);
+            assert_eq!(
+                parse_request(&req),
+                Some(Req {
+                    flags,
+                    query: &strs[0],
+                    after: &strs[1],
+                    platform: &strs[2],
+                }),
+                "case {case}"
+            );
+            // damaged, or plain noise: never a panic, and what is parsed
+            // comes from the buffer
+            let mut bad = req.clone();
+            rng.mutate(&mut bad);
+            if rng.one_in(4) {
+                let n = rng.below(48);
+                bad = rng.bytes(n);
+            }
+            if let Some(r) = parse_request(&bad) {
+                assert!(bad.len() >= 9 + r.query.len(), "case {case}");
+                for s in [r.query, r.after, r.platform] {
+                    assert!(!s.contains('\0'), "case {case}");
+                }
+            }
+        }
+        within(start, "requests");
+    }
+
+    fn random_provided(rng: &mut Rng) -> Provided {
+        // now and then a string too long for the wire's u16 lengths
+        let long = |rng: &mut Rng| {
+            if rng.one_in(200) {
+                "x".repeat(65_530 + rng.below(10))
+            } else {
+                rng.string(60)
+            }
+        };
+        let path = long(rng);
+        let package = long(rng);
+        let target = long(rng);
+        Provided {
+            path,
+            package,
+            mode: rng.next() as u32,
+            size: rng.next(),
+            // an empty target is no symlink: it decodes as None
+            symlink: (!target.is_empty()).then_some(target),
+            current: rng.one_in(2),
+        }
+    }
+
+    const ARCHS: [Arch; 6] = [
+        Arch::Any,
+        Arch::X86,
+        Arch::Amd64,
+        Arch::Arm,
+        Arch::Arm64,
+        Arch::RiscV64,
+    ];
+    const OSES: [Os; 4] = [Os::Any, Os::Linux, Os::Darwin, Os::Windows];
+
+    /// Push entries as `serve` does (stop at the first that doesn't fit)
+    /// and check the reply: within its cap, aligned, and decoding back to
+    /// exactly the entries that fit.
+    fn fill<'a, T>(cap: usize, items: &'a [T]) -> (Vec<u8>, usize, bool)
+    where
+        &'a T: Into<Wire<'a>>,
+    {
+        let mut r = Reply::new(cap);
+        let fit = items.iter().take_while(|e| r.push(*e)).count();
+        assert_eq!(r.count() as usize, fit);
+        let more = fit < items.len();
+        let buf = r.finish(more);
+        assert!(buf.len() <= cap, "{} bytes for a cap of {cap}", buf.len());
+        assert_eq!(buf.len() % 8, 0);
+        (buf, fit, more)
+    }
+
+    #[test]
+    fn random_replies_fit_their_cap_and_decode_back() {
+        let start = Instant::now();
+        let mut rng = Rng::new(2);
+        for case in 0..3_000 {
+            let span = if rng.one_in(2) { 400 } else { MAX_BUF };
+            let cap = REPLY_HEAD + rng.below(span);
+            let n = rng.below(24);
+
+            let items: Vec<Provided> = (0..n).map(|_| random_provided(&mut rng)).collect();
+            let (buf, fit, more) = fill(cap, &items);
+            assert_eq!(
+                parse_reply(&buf),
+                Some((items[..fit].to_vec(), more)),
+                "case {case}"
+            );
+
+            let pkgs: Vec<PackageInfo> = items
+                .iter()
+                .map(|p| PackageInfo {
+                    name: p.path.clone(),
+                    base: p.package.clone(),
+                    size: p.size,
+                    current: p.current,
+                    unsigned: p.mode & 1 != 0,
+                })
+                .collect();
+            let (buf, fit, more) = fill(cap, &pkgs);
+            assert_eq!(
+                parse_packages(&buf),
+                Some((pkgs[..fit].to_vec(), more)),
+                "case {case}"
+            );
+
+            let dbs: Vec<DatabaseInfo> = items
+                .iter()
+                .map(|p| DatabaseInfo {
+                    name: p.path.clone(),
+                    archos: ArchOs::new(*rng.pick(&OSES), *rng.pick(&ARCHS)),
+                    version: p.package.clone(),
+                    packages: p.size,
+                    primary: p.current,
+                })
+                .collect();
+            let (buf, fit, more) = fill(cap, &dbs);
+            assert_eq!(
+                parse_databases(&buf),
+                Some((dbs[..fit].to_vec(), more)),
+                "case {case}"
+            );
+
+            let status: Vec<(&'static str, String)> = items
+                .iter()
+                .map(|p| (*rng.pick(&["version", "build", ""]), p.package.clone()))
+                .collect();
+            let (buf, fit, _) = fill(cap, &status);
+            let want: Vec<(String, String)> = status[..fit]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+            assert_eq!(parse_status(&buf), Some(want), "case {case}");
+        }
+        within(start, "replies");
+    }
+
+    #[test]
+    fn reply_decoders_survive_damage_and_forged_counts() {
+        let start = Instant::now();
+        let mut rng = Rng::new(3);
+        for case in 0..20_000 {
+            let mut buf = if rng.one_in(8) {
+                let n = rng.below(256);
+                rng.bytes(n)
+            } else {
+                let n = 1 + rng.below(6);
+                let items: Vec<Provided> = (0..n).map(|_| random_provided(&mut rng)).collect();
+                fill(MAX_BUF, &items).0
+            };
+            rng.mutate(&mut buf);
+            if rng.one_in(4) && buf.len() >= 4 {
+                // the count of a client that trusts it would allocate
+                // or loop for this long
+                buf[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+            }
+            // an entry is 24 bytes at least: no more than that many,
+            // whatever the count says
+            let most = buf.len() / ENTRY_HEAD;
+            if let Some((l, _)) = parse_reply(&buf) {
+                assert!(l.len() <= most, "case {case}");
+            }
+            if let Some((l, _)) = parse_packages(&buf) {
+                assert!(l.len() <= most, "case {case}");
+            }
+            if let Some((l, _)) = parse_databases(&buf) {
+                assert!(l.len() <= most, "case {case}");
+            }
+            if let Some(l) = parse_status(&buf) {
+                assert!(l.len() <= most, "case {case}");
+            }
+        }
+        // a forged count over an empty page: refused at once
+        let mut buf = vec![0u8; REPLY_HEAD];
+        buf[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(parse_reply(&buf), None);
+        within(start, "decoders");
+    }
+
+    #[test]
+    fn damaged_provides_sections_are_refused_or_safe_to_query() {
+        let start = Instant::now();
+        let mut rng = Rng::new(4);
+        for case in 0..3_000 {
+            let records = 1 + rng.below(8);
+            let mut m: BTreeMap<String, Vec<Source>> = BTreeMap::new();
+            for _ in 0..rng.below(12) {
+                let path = rng.string(20);
+                let srcs = (0..rng.below(3))
+                    .map(|_| Source {
+                        rec: rng.below(records) as u32,
+                        mode: rng.next() as u32,
+                        size: rng.next(),
+                        target: rng.string(8),
+                    })
+                    .collect();
+                m.insert(path, srcs);
+            }
+            let (mut count, mut raw) = encode(&m);
+            // intact now and then, so that queries on what is accepted run
+            if !rng.one_in(4) {
+                rng.mutate(&mut raw);
+            }
+            match rng.below(4) {
+                0 => count = u32::MAX,
+                1 => count = count.wrapping_add(rng.below(3) as u32).wrapping_sub(1),
+                _ => {}
+            }
+            let Ok(t) = Table::decode(count, raw, records) else {
+                continue;
+            };
+            // accepted: every query answers without panicking
+            for i in 0..t.len() {
+                let p = t.path(i).to_string();
+                assert_eq!(t.find(&p), Some(i), "case {case}");
+                for e in t.entries(i) {
+                    assert!((e.rec as usize) < records, "case {case}");
+                }
+            }
+            for _ in 0..8 {
+                let k = rng.string(20);
+                assert!(t.lower_bound(&k) <= t.upper_bound(&k), "case {case}");
+                let _ = t.find(&k);
+            }
+        }
+        within(start, "provides sections");
+    }
+
+    #[test]
+    fn a_forged_path_count_fails_without_reserving_for_it() {
+        // a few bytes claiming 4 billion paths (the count is not covered
+        // by anything the owner of the data directory cannot rewrite)
+        let mut m = BTreeMap::new();
+        m.insert("a".to_string(), vec![src(0, 1)]);
+        let (_, raw) = encode(&m);
+        assert!(Table::decode(u32::MAX, raw, 1).is_err());
     }
 }
