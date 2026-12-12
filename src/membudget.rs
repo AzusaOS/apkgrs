@@ -11,12 +11,11 @@
 //! 1. the block caches of the least recently used packages, coldest first
 //!    (they are read again from the local cache file when needed);
 //! 2. if that is not enough, packages are closed entirely, coldest first,
-//!    as [`Db::unload_idle`](crate::Db::unload_idle) does (but the
-//!    [`KEEP_OPEN`] most recently used, unless idle for a couple of
-//!    seconds, so that the packages in active use are not closed and
-//!    reopened in a loop):
-//!    their tables are reloaded from the local cache file on next use, with
-//!    the same inode numbers.
+//!    as [`Db::unload_idle`](crate::Db::unload_idle) does: their tables are
+//!    reloaded from the local cache file on next use, with the same inode
+//!    numbers. The 16 most recently used (`KEEP_OPEN`) are closed only
+//!    once idle for a second or two, so that the packages in active use
+//!    are not closed and reopened in a loop.
 //!
 //! Reclaiming goes down to 7/8 of the budget, so it runs once per budget/8
 //! bytes of new cache at most. Only one thread reclaims at a time; others
@@ -185,7 +184,7 @@ pub(crate) fn maybe_reclaim() {
 
 /// Reclaim from `victims` (with their stamps) while `over()` (bytes over
 /// the target) is not 0: block caches first, coldest first, then closing
-/// them, but the [`KEEP_OPEN`] hottest only if idle since before `before`
+/// them, but the `KEEP_OPEN` hottest only if idle since before `before`
 /// (seconds since the Unix epoch).
 fn reclaim_from(victims: &mut [(u64, Arc<dyn Reclaim>)], over: impl Fn() -> usize, before: u64) {
     victims.sort_by_key(|v| v.0);
