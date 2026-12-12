@@ -23,6 +23,7 @@ use fstool::fs::squashfs::Squashfs;
 use crate::error::{Error, Result};
 use crate::http::Net;
 use crate::json::Value;
+use crate::membudget::{self, Charge};
 use crate::remote::RemoteFile;
 use crate::sync::{LockExt as _, RwLockExt as _};
 
@@ -259,13 +260,28 @@ impl Dir {
 
 #[derive(Default)]
 struct Nodes {
-    paths: HashMap<u32, String>,
     attrs: HashMap<u32, Attr>,
     dirs: HashMap<u32, Arc<Dir>>,
     /// squashfs inode reference of every node seen in a listing (and of
     /// the root).
     refs: HashMap<u32, u64>,
+    /// What the maps hold (estimated), charged to the memory budget.
+    charge: Charge,
 }
+
+/// Estimated memory of a cached attribute (hash map slot included).
+const ATTR_BYTES: usize = 2 * std::mem::size_of::<(u32, Attr)>();
+/// Estimated memory of a directory entry, besides its name: the entry, its
+/// inode reference and name index slots.
+const ENTRY_BYTES: usize =
+    std::mem::size_of::<DirEntry>() + 2 * std::mem::size_of::<(u32, u64)>() + 4;
+/// Estimated memory of a cached directory, besides its entries.
+const DIR_BYTES: usize = 128;
+/// Estimated memory of an open package besides its tables and caches
+/// (structures, superblock, file handle).
+const OPEN_BYTES: usize = 4096;
+/// Estimated overhead of a cache entry (map slot, reference count).
+const ENTRY_OVERHEAD: usize = 64;
 
 /// Decoded file inodes kept per package (block lists: 4 bytes a block).
 const CACHED_FILES: usize = 256;
@@ -276,10 +292,17 @@ const CACHED_FILES: usize = 256;
 /// miss), and a lookup stamps its entry with the current tick: entries
 /// used since the last miss tie, which is all eviction needs. Eviction
 /// scans for the oldest entry: fine for the few hundred entries these hold.
+///
+/// Every entry is charged to the process-wide memory budget with the
+/// weight given when inserted (see [`membudget`]); its owner calls
+/// [`membudget::maybe_reclaim`] after inserting, once the lock is released.
 struct Lru<K, V> {
-    map: HashMap<K, (AtomicU64, Arc<V>)>,
+    /// Entry: last use, value, weight in bytes.
+    map: HashMap<K, (AtomicU64, Arc<V>, usize)>,
     tick: AtomicU64,
     cap: usize,
+    /// Sum of the weights of the entries.
+    charge: Charge,
 }
 
 impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
@@ -288,12 +311,13 @@ impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
             map: HashMap::new(),
             tick: AtomicU64::new(0),
             cap,
+            charge: Charge::default(),
         }
     }
 
     /// Run `f` on the entry for `k`, marking it used.
     fn with<R>(&self, k: K, f: impl FnOnce(&Arc<V>) -> R) -> Option<R> {
-        let (stamp, v) = self.map.get(&k)?;
+        let (stamp, v, _) = self.map.get(&k)?;
         let now = self.tick.load(Ordering::Relaxed);
         // written only when it changes: hot entries stay shared in caches
         if stamp.load(Ordering::Relaxed) != now {
@@ -306,9 +330,10 @@ impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
         self.with(k, Arc::clone)
     }
 
-    /// Cache `v` for `k` (or return the one another thread cached
-    /// meanwhile), evicting the least recently used beyond the bound.
-    fn insert(&mut self, k: K, v: V) -> Arc<V> {
+    /// Cache `v`, of `weight` bytes, for `k` (or return the one another
+    /// thread cached meanwhile), evicting the least recently used beyond
+    /// the bound.
+    fn insert(&mut self, k: K, v: V, weight: usize) -> Arc<V> {
         if let Some(v) = self.get(k) {
             return v;
         }
@@ -321,23 +346,71 @@ impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
             else {
                 break;
             };
-            // a user of the value keeps its own reference until it is done
-            self.map.remove(&old);
+            self.remove(old);
         }
         let tick = *self.tick.get_mut() + 1;
         *self.tick.get_mut() = tick;
         let v = Arc::new(v);
-        self.map.insert(k, (AtomicU64::new(tick), v.clone()));
+        self.charge.add(weight);
+        self.map
+            .insert(k, (AtomicU64::new(tick), v.clone(), weight));
         v
+    }
+
+    fn remove(&mut self, k: K) {
+        // a user of the value keeps its own reference until it is done
+        if let Some((_, _, w)) = self.map.remove(&k) {
+            self.charge.sub(w);
+        }
+    }
+
+    /// Evict the least recently used entries until `want` bytes are
+    /// released or the cache is empty; returns the bytes released.
+    fn shrink(&mut self, want: usize) -> usize {
+        let held = self.charge.get();
+        if want >= held {
+            self.clear();
+            return held;
+        }
+        let mut by_age: Vec<(u64, K)> = self
+            .map
+            .iter()
+            .map(|(k, e)| (e.0.load(Ordering::Relaxed), *k))
+            .collect();
+        by_age.sort_unstable_by_key(|e| e.0);
+        for (_, k) in by_age {
+            if held - self.charge.get() >= want {
+                break;
+            }
+            self.remove(k);
+        }
+        held - self.charge.get()
     }
 
     fn clear(&mut self) {
         self.map.clear();
+        self.charge.sub(self.charge.get());
+    }
+
+    #[cfg(test)]
+    /// Bytes charged for the entries.
+    fn charged(&self) -> usize {
+        self.charge.get()
+    }
+
+    /// The charge is the sum of the entries' weights.
+    #[cfg(test)]
+    fn check(&self) {
+        let sum: usize = self.map.values().map(|e| e.2).sum();
+        assert_eq!(sum, self.charge.get());
     }
 }
 
 /// An opened (downloaded header + hash table, mounted squashfs) package.
 struct Opened {
+    /// The image's tables and this structure, charged to the budget (the
+    /// caches charge themselves).
+    _base: Charge,
     image: Image,
     /// squashfs inode number of the root directory
     root_n: u32,
@@ -352,6 +425,70 @@ enum State {
     Closed,
     Open(Arc<Opened>),
     Failed(Instant, String),
+}
+
+/// What of a package the memory budget reclaims from (see [`membudget`]):
+/// it outlives neither the package nor its registration.
+struct Live {
+    /// Read-locked by every access (to clone the opened package), written
+    /// only to open, unload or evict it.
+    state: RwLock<State>,
+    /// Last access, seconds since the Unix epoch (0: never).
+    last_used: AtomicU64,
+    /// [`membudget::clock`] at the last access.
+    stamp: AtomicU64,
+    /// Registered with the memory budget (on first open).
+    registered: AtomicBool,
+}
+
+impl Live {
+    /// The opened package, if open; `None` too when the state is locked
+    /// (being opened or closed): reclaiming does not wait for that.
+    fn try_opened(&self) -> Option<Arc<Opened>> {
+        let st = match self.state.try_read() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        match &*st {
+            State::Open(o) => Some(o.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl membudget::Reclaim for Live {
+    fn stamp(&self) -> u64 {
+        self.stamp.load(Ordering::Relaxed)
+    }
+
+    fn shrink(&self, want: usize) -> usize {
+        self.try_opened().map_or(0, |o| o.shrink(want))
+    }
+
+    fn close_if_idle(&self, before: u64) -> bool {
+        let mut st = match self.state.try_write() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        if self.last_used.load(Ordering::Relaxed) >= before {
+            return false;
+        }
+        close(&mut st)
+    }
+}
+
+/// Close an open package: its caches go at once, even while a read in
+/// progress keeps the rest until it is done. Returns whether it was open.
+fn close(st: &mut State) -> bool {
+    let State::Open(o) = &*st else {
+        return false;
+    };
+    o.files.write_or_recover().clear();
+    o.meta.clear();
+    *st = State::Closed;
+    true
 }
 
 /// Result of [`Package::evict_if_idle`].
@@ -376,8 +513,8 @@ pub struct Package {
     meta: Vec<u8>,
     archos: crate::osarch::ArchOs,
     start_ino: AtomicU64,
-    /// Last access, seconds since the Unix epoch (0: never).
-    last_used: AtomicU64,
+    /// State and use, shared with the memory budget.
+    live: Arc<Live>,
     /// Every block of the local file was verified present (background
     /// filling is done); survives unloading, reset when the file is evicted.
     complete: AtomicBool,
@@ -386,9 +523,6 @@ pub struct Package {
     fill_backoff: Mutex<(Option<Instant>, Duration)>,
     /// A local unsigned squashfs image at `local` (see `Config::unsigned`).
     unsigned: bool,
-    /// Read-locked by every access (to clone the opened package), written
-    /// only to open, unload or evict it.
-    state: RwLock<State>,
 }
 
 impl std::fmt::Debug for Package {
@@ -465,11 +599,15 @@ impl Package {
             sig,
             meta,
             start_ino: AtomicU64::new(0),
-            last_used: AtomicU64::new(0),
+            live: Arc::new(Live {
+                state: RwLock::new(State::Closed),
+                last_used: AtomicU64::new(0),
+                stamp: AtomicU64::new(0),
+                registered: AtomicBool::new(false),
+            }),
             complete: AtomicBool::new(false),
             fill_backoff: Mutex::new((None, FILL_RETRY_MIN)),
             unsigned: false,
-            state: RwLock::new(State::Closed),
         }
     }
 
@@ -540,7 +678,7 @@ impl Package {
 
     /// When the package was last accessed by this process, if ever.
     pub fn last_used(&self) -> Option<SystemTime> {
-        match self.last_used.load(Ordering::Relaxed) {
+        match self.live.last_used.load(Ordering::Relaxed) {
             0 => None,
             s => Some(UNIX_EPOCH + Duration::from_secs(s)),
         }
@@ -555,7 +693,7 @@ impl Package {
 
     /// Whether the package image is currently open in this process.
     pub fn is_open(&self) -> bool {
-        matches!(*self.state.read_or_recover(), State::Open(_))
+        matches!(*self.live.state.read_or_recover(), State::Open(_))
     }
 
     /// Unload the package from memory if it was not used since `cutoff`:
@@ -563,18 +701,11 @@ impl Package {
     /// cache file stays, and the next access reopens it from disk (inode
     /// numbers are unchanged). Returns whether it was unloaded.
     pub(crate) fn unload_if_idle(&self, cutoff: SystemTime) -> bool {
-        let mut st = self.state.write_or_recover();
-        if !matches!(*st, State::Open(_)) || self.last_used().is_some_and(|t| t >= cutoff) {
+        let mut st = self.live.state.write_or_recover();
+        if self.last_used().is_some_and(|t| t >= cutoff) {
             return false;
         }
-        // a read in progress keeps its own reference until it is done;
-        // the caches (decompressed blocks) go now regardless
-        if let State::Open(o) = &*st {
-            o.files.write_or_recover().clear();
-            o.meta.clear();
-        }
-        *st = State::Closed;
-        true
+        close(&mut st)
     }
 
     /// One step of background filling (see [`Db::fill_step`](crate::Db::fill_step)):
@@ -595,7 +726,7 @@ impl Package {
         {
             return Ok(None);
         }
-        let o = match &*self.state.read_or_recover() {
+        let o = match &*self.live.state.read_or_recover() {
             State::Open(o) => o.clone(),
             _ => return Ok(None),
         };
@@ -633,7 +764,7 @@ impl Package {
             // not a cache file: never deleted
             return Ok(Evict::Absent);
         }
-        let mut st = self.state.write_or_recover();
+        let mut st = self.live.state.write_or_recover();
         if let Some(t) = self.last_used()
             && t >= cutoff
         {
@@ -658,11 +789,7 @@ impl Package {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Evict::Absent,
             Err(e) => return Err(e.into()),
         };
-        if let State::Open(o) = &*st {
-            o.files.write_or_recover().clear();
-            o.meta.clear();
-        }
-        *st = State::Closed;
+        close(&mut st);
         Ok(res)
     }
 
@@ -672,13 +799,19 @@ impl Package {
             .map_or(1, |d| d.as_secs().max(1));
         // written once a second at most: a store on every access would
         // bounce the cache line between parallel readers
-        if self.last_used.load(Ordering::Relaxed) != now {
-            self.last_used.store(now, Ordering::Relaxed);
+        let live = &*self.live;
+        if live.last_used.load(Ordering::Relaxed) != now {
+            live.last_used.store(now, Ordering::Relaxed);
         }
-        if let State::Open(o) = &*self.state.read_or_recover() {
+        // the same for the budget's use clock, which moves on cache misses
+        let tick = membudget::clock();
+        if live.stamp.load(Ordering::Relaxed) != tick {
+            live.stamp.store(tick, Ordering::Relaxed);
+        }
+        if let State::Open(o) = &*live.state.read_or_recover() {
             return Ok(o.clone());
         }
-        let mut st = self.state.write_or_recover();
+        let mut st = live.state.write_or_recover();
         match &*st {
             State::Open(o) => return Ok(o.clone()),
             State::Failed(when, msg) if when.elapsed() < RETRY_AFTER => {
@@ -690,6 +823,12 @@ impl Package {
             Ok(o) => {
                 let o = Arc::new(o);
                 *st = State::Open(o.clone());
+                drop(st);
+                if !live.registered.swap(true, Ordering::Relaxed) {
+                    let weak = Arc::downgrade(&self.live);
+                    membudget::register(weak);
+                }
+                membudget::maybe_reclaim();
                 Ok(o)
             }
             Err(e) => {
@@ -728,15 +867,25 @@ impl Package {
         let meta = meta::Meta::new(sq.superblock());
         let root = meta.inode(&image, meta.root_ref)?;
         let mut nodes = Nodes::default();
-        nodes.paths.insert(1, "/".to_string());
         nodes.refs.insert(1, meta.root_ref);
+        let tables = match &image {
+            Image::Remote(r) => r.mem_size(),
+            Image::Local(_) => 0,
+        };
         Ok(Opened {
+            _base: Charge::new(OPEN_BYTES + tables),
             image,
             root_n: root.number,
             nodes: RwLock::new(nodes),
             files: RwLock::new(Lru::new(CACHED_FILES)),
             meta,
         })
+    }
+
+    /// Bytes charged to the memory budget by this package (if open).
+    #[cfg(test)]
+    fn charged(&self) -> usize {
+        self.live.try_opened().map_or(0, |o| o.charged())
     }
 
     /// Download and verify the whole package into the local cache.
@@ -835,22 +984,36 @@ impl Opened {
         }
     }
 
-    fn path_of(&self, ino: u32) -> Result<String> {
-        if let Some(p) = self.nodes.read_or_recover().paths.get(&ino) {
-            return Ok(p.clone());
-        }
-        self.discover(ino)
+    #[cfg(test)]
+    /// Bytes charged to the memory budget: tables, listings and caches.
+    fn charged(&self) -> usize {
+        self._base.get()
+            + self.nodes.read_or_recover().charge.get()
+            + self.files.read_or_recover().charged()
+            + self.meta.charged()
     }
 
-    /// Find the path of a node never seen through lookup/readdir (e.g. one
-    /// the kernel learned from a previous process) by walking the tree.
-    /// Every directory listed on the way is cached.
-    fn discover(&self, ino: u32) -> Result<String> {
+    /// Release cached blocks and inodes, least recently used first, until
+    /// `want` bytes are released (see [`membudget::Reclaim::shrink`]).
+    /// Tables and listings stay: they go when the package is closed.
+    fn shrink(&self, want: usize) -> usize {
+        let mut freed = self.meta.shrink(want);
+        if freed < want {
+            freed += self.files.write_or_recover().shrink(want - freed);
+        }
+        freed
+    }
+
+    /// Find a node never seen through lookup/readdir (e.g. one the kernel
+    /// learned from a previous process, or before the package was closed
+    /// and reopened) by walking the tree. Every directory listed on the
+    /// way is cached.
+    fn discover(&self, ino: u32) -> Result<()> {
         let mut queue = std::collections::VecDeque::from([1u32]);
         while let Some(dir) = queue.pop_front() {
             for e in self.node_readdir(dir)?.iter() {
                 if e.ino == ino {
-                    return self.path_of_known(ino);
+                    return Ok(());
                 }
                 if e.kind == FileKind::Dir {
                     queue.push_back(e.ino);
@@ -858,15 +1021,6 @@ impl Opened {
             }
         }
         Err(Error::NotFound)
-    }
-
-    fn path_of_known(&self, ino: u32) -> Result<String> {
-        self.nodes
-            .read_or_recover()
-            .paths
-            .get(&ino)
-            .cloned()
-            .ok_or(Error::NotFound)
     }
 
     /// Local inode of the node at `path`, walking the cached (indexed)
@@ -921,7 +1075,13 @@ impl Opened {
             mtime: i.mtime,
             size: i.size,
         };
-        self.nodes.write_or_recover().attrs.insert(ino, a.clone());
+        {
+            let mut nodes = self.nodes.write_or_recover();
+            if nodes.attrs.insert(ino, a.clone()).is_none() {
+                nodes.charge.add(ATTR_BYTES);
+            }
+        }
+        membudget::maybe_reclaim();
         Ok((a, i))
     }
 
@@ -941,7 +1101,6 @@ impl Opened {
         if let Some(d) = self.nodes.read_or_recover().dirs.get(&ino) {
             return Ok(d.clone());
         }
-        let p = self.path_of(ino)?;
         let (_, inode) = self.inode(ino)?;
         let raw = self.meta.list(&self.image, &inode)?;
         let mut refs = Vec::with_capacity(raw.len());
@@ -958,19 +1117,29 @@ impl Opened {
             })
             .collect();
         let dir = Arc::new(Dir::new(list));
-        let mut nodes = self.nodes.write_or_recover();
-        for (e, (ino, r)) in dir.list.iter().zip(refs) {
-            nodes.refs.entry(ino).or_insert(r);
-            nodes.paths.entry(ino).or_insert_with(|| {
-                if p == "/" {
-                    format!("/{}", e.name)
-                } else {
-                    format!("{p}/{}", e.name)
+        let weight = DIR_BYTES
+            + dir
+                .list
+                .iter()
+                .map(|e| ENTRY_BYTES + e.name.len())
+                .sum::<usize>();
+        let dir = {
+            let mut nodes = self.nodes.write_or_recover();
+            for (ino, r) in refs {
+                nodes.refs.entry(ino).or_insert(r);
+            }
+            // another thread may have listed it meanwhile: keep the first
+            match nodes.dirs.entry(ino) {
+                std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let d = e.insert(dir).clone();
+                    nodes.charge.add(weight);
+                    d
                 }
-            });
-        }
-        // another thread may have listed it meanwhile: keep the first
-        Ok(nodes.dirs.entry(ino).or_insert(dir).clone())
+            }
+        };
+        membudget::maybe_reclaim();
+        Ok(dir)
     }
 
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
@@ -992,7 +1161,10 @@ impl Opened {
             None => {
                 let r = self.inode_ref(ino)?;
                 let f = self.meta.file(&self.image, r)?;
-                self.files.write_or_recover().insert(ino, f)
+                let w = f.mem_size();
+                let f = self.files.write_or_recover().insert(ino, f, w);
+                membudget::maybe_reclaim();
+                f
             }
         };
         self.meta.read(&self.image, &f, offset, buf)
@@ -1013,8 +1185,9 @@ impl Opened {
 /// superblock. Results are the same as `Squashfs::list_path`,
 /// `inode_meta`, `read_symlink` and file reads (the tests compare them).
 mod meta {
-    use super::{Image, Lru, RwLock};
+    use super::{ENTRY_OVERHEAD, Image, Lru, RwLock};
     use crate::error::{Error, Result};
+    use crate::membudget;
     use crate::sync::RwLockExt as _;
     use fstool::compression::Algo;
     use fstool::fs::EntryKind;
@@ -1112,6 +1285,16 @@ mod meta {
         fragment: Option<(u64, u32, u32)>,
     }
 
+    impl File {
+        /// Estimated memory held, for the budget.
+        pub fn mem_size(&self) -> usize {
+            std::mem::size_of::<File>()
+                + self.blocks.capacity() * 4
+                + self.offsets.capacity() * 8
+                + ENTRY_OVERHEAD
+        }
+    }
+
     struct Block {
         data: Vec<u8>,
         /// Size on disk, header included: the next block follows.
@@ -1189,6 +1372,30 @@ mod meta {
             )
         }
 
+        #[cfg(test)]
+        /// Bytes charged by the caches.
+        pub fn charged(&self) -> usize {
+            self.metablocks.read_or_recover().charged() + self.data.read_or_recover().charged()
+        }
+
+        /// The caches' charges are the sums of their entries' weights.
+        #[cfg(test)]
+        pub fn check(&self) {
+            self.metablocks.read_or_recover().check();
+            self.data.read_or_recover().check();
+        }
+
+        /// Evict cached blocks, least recently used first (data blocks
+        /// before metadata), until `want` bytes are released; returns the
+        /// bytes released.
+        pub fn shrink(&self, want: usize) -> usize {
+            let mut freed = self.data.write_or_recover().shrink(want);
+            if freed < want {
+                freed += self.metablocks.write_or_recover().shrink(want - freed);
+            }
+            freed
+        }
+
         /// Drop the cached blocks.
         pub fn clear(&self) {
             self.metablocks.write_or_recover().clear();
@@ -1220,11 +1427,14 @@ mod meta {
             if data.len() > METABLOCK {
                 return Err(bad(format!("metadata block at {at} is too large")));
             }
+            let w = data.capacity() + ENTRY_OVERHEAD;
             let b = Block {
                 data,
                 on_disk: 2 + len as u64,
             };
-            Ok(self.metablocks.write_or_recover().insert(at, b))
+            let b = self.metablocks.write_or_recover().insert(at, b, w);
+            membudget::maybe_reclaim();
+            Ok(b)
         }
 
         /// Read `n` bytes at `c`, advancing it across blocks.
@@ -1458,7 +1668,10 @@ mod meta {
             let mut raw = vec![0u8; len as usize];
             read_exact(img, at, &mut raw)?;
             let data = self.decompress(raw, word & UNCOMPRESSED == 0, self.block_size as usize)?;
-            Ok(self.data.write_or_recover().insert(at, data))
+            let w = data.capacity() + ENTRY_OVERHEAD;
+            let b = self.data.write_or_recover().insert(at, data, w);
+            membudget::maybe_reclaim();
+            Ok(b)
         }
 
         /// Run `f` on the decompressed data or fragment block at `at`:
@@ -1723,6 +1936,8 @@ mod tests {
 
     #[test]
     fn caches_are_bounded_and_dropped_on_unload() {
+        // what stays cached depends on the process-wide budget
+        let _budget = crate::membudget::tests::budget_lock();
         let (p, dir) = package("bounded");
         let o = p.opened().unwrap();
         o.files.write_or_recover().cap = 3;
@@ -1753,24 +1968,49 @@ mod tests {
     fn lru_evicts_the_least_recently_used() {
         let mut l: Lru<u32, u32> = Lru::new(3);
         for k in 0..3 {
-            l.insert(k, k * 10);
+            l.insert(k, k * 10, 1);
         }
         // touching 0 makes 1 the oldest
         assert_eq!(l.get(0).as_deref(), Some(&0));
-        l.insert(3, 30);
+        l.insert(3, 30, 1);
         assert!(l.get(1).is_none());
         assert_eq!(l.map.len(), 3);
         // inserting an existing key keeps the first value
-        assert_eq!(*l.insert(3, 99), 30);
+        assert_eq!(*l.insert(3, 99, 1), 30);
         // a value in use survives eviction for its user
         let v = l.get(2).unwrap();
-        l.insert(4, 40);
-        l.insert(5, 50);
-        l.insert(6, 60);
+        l.insert(4, 40, 1);
+        l.insert(5, 50, 1);
+        l.insert(6, 60, 1);
         assert!(l.get(2).is_none());
         assert_eq!(*v, 20);
+        assert_eq!(l.charged(), 3);
         l.clear();
         assert!(l.map.is_empty());
+        assert_eq!(l.charged(), 0);
+    }
+
+    #[test]
+    fn lru_shrinks_oldest_first_and_charges_its_entries() {
+        let mut l: Lru<u32, u32> = Lru::new(10);
+        for k in 0..5 {
+            l.insert(k, k, 100 + k as usize);
+        }
+        assert_eq!(l.charged(), 510);
+        // touch 0: 1 and 2 are now the oldest
+        l.get(0);
+        l.insert(9, 9, 1);
+        assert_eq!(l.shrink(150), 101 + 102);
+        assert!(l.get(1).is_none() && l.get(2).is_none() && l.get(0).is_some());
+        l.check();
+        // asking for more than held empties it
+        assert_eq!(l.shrink(10_000), 100 + 103 + 104 + 1);
+        assert!(l.map.is_empty());
+        l.check();
+        // dropping releases what is held: the charge balances (checked
+        // by Charge itself; here, that nothing panics)
+        l.insert(1, 1, 5);
+        drop(l);
     }
 
     #[test]
@@ -1807,6 +2047,154 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Read every test file of `p` and check its bytes.
+    fn read_all_files(p: &Package) {
+        for (path, c) in files() {
+            assert_eq!(p.read_file(&path).unwrap(), c, "{path}");
+        }
+    }
+
+    #[test]
+    fn charges_balance_with_what_is_cached() {
+        // reclaiming by other tests must not get in the way
+        let _budget = crate::membudget::tests::budget_lock();
+        let (p, dir) = package("charges");
+        read_all_files(&p);
+        p.read_dir("/many").unwrap();
+        let o = p.opened().unwrap();
+        let nodes = o.nodes.read_or_recover().charge.get();
+        assert!(nodes > 0);
+        assert!(o.meta.charged() > 0 && o.files.read_or_recover().charged() > 0);
+        assert_eq!(p.charged(), o.charged());
+        o.files.read_or_recover().check();
+        o.meta.check();
+        // shrinking releases what it says, and the books still balance
+        let before = o.charged();
+        let freed = o.shrink(100_000);
+        assert!(freed >= 100_000, "{freed}");
+        assert_eq!(o.charged(), before - freed);
+        o.files.read_or_recover().check();
+        o.meta.check();
+        // a full shrink leaves the tables and listings only
+        o.shrink(usize::MAX);
+        assert_eq!(o.charged(), o._base.get() + nodes);
+        // closing drops the caches now, the rest with the last reference
+        let future = SystemTime::now() + Duration::from_secs(60);
+        read_all_files(&p);
+        assert!(p.unload_if_idle(future));
+        assert_eq!(o.meta.charged() + o.files.read_or_recover().charged(), 0);
+        assert_eq!(p.charged(), 0);
+        drop(o);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn over_budget_caches_shrink() {
+        let _budget = crate::membudget::tests::budget_lock();
+        let pkgs: Vec<(Package, PathBuf)> =
+            (0..4).map(|i| package(&format!("budget{i}"))).collect();
+        for (p, _) in &pkgs {
+            read_all_files(p);
+        }
+        let held: usize = pkgs.iter().map(|p| p.0.charged()).sum();
+        assert!(held > 4 << 20, "{held}");
+        // a budget of a quarter of that: the coldest give their caches
+        // back first
+        crate::membudget::set_cache_budget(held as u64 / 4);
+        let after: Vec<usize> = pkgs.iter().map(|p| p.0.charged()).collect();
+        assert!(after.iter().sum::<usize>() <= held / 4, "{after:?}");
+        assert!(after[0] < after[3], "{after:?}");
+        // reading under a budget too small for anything stays correct
+        crate::membudget::set_cache_budget(1);
+        for (p, _) in &pkgs {
+            read_all_files(p);
+            let o = p.opened().unwrap();
+            // whatever is cached is at most what the last miss brought
+            assert!(o.meta.charged() + o.files.read_or_recover().charged() < 1 << 20);
+        }
+        for (_, dir) in pkgs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn closed_packages_reopen_with_the_same_nodes() {
+        // reclaiming by other tests must not get in the way
+        let _budget = crate::membudget::tests::budget_lock();
+        let (p, dir) = package("reopen");
+        let many = p.stat("/many").unwrap().ino;
+        let f = p.node_lookup(many, "f07").unwrap();
+        let live: &dyn crate::membudget::Reclaim = &*p.live;
+        // used just now: kept; closed when idle long enough
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(!live.close_if_idle(now - 1));
+        assert!(live.close_if_idle(now + 1));
+        assert!(!p.is_open());
+        // an inode number from before, never looked up since: found again
+        assert_eq!(p.node_attr(f.ino).unwrap(), f);
+        let mut buf = vec![0u8; 5000];
+        let n = p.node_read(f.ino, 100, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &files()[5 + 7].1[100..100 + n]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_reads_across_packages_under_a_tiny_budget() {
+        let _budget = crate::membudget::tests::budget_lock();
+        crate::membudget::set_cache_budget(64 << 10);
+        let pkgs: Vec<(Package, PathBuf)> = (0..6).map(|i| package(&format!("tiny{i}"))).collect();
+        let all = files();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // closes every package now and then, as reclaiming does with
+            // idle ones, while the readers go on
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for (p, _) in &pkgs {
+                        crate::membudget::Reclaim::close_if_idle(&*p.live, u64::MAX);
+                    }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+            let readers: Vec<_> = (0..8u64)
+                .map(|t| {
+                    let (pkgs, all) = (&pkgs, &all);
+                    s.spawn(move || {
+                        let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ t;
+                        let mut buf = vec![0u8; 40_000];
+                        for _ in 0..400 {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            let p = &pkgs[(x % pkgs.len() as u64) as usize].0;
+                            let (path, c) = &all[((x >> 4) % all.len() as u64) as usize];
+                            let off = (x >> 8) as usize % c.len().max(1);
+                            let len = ((x >> 40) as usize % buf.len()) + 1;
+                            let n = p.read_at(path, off as u64, &mut buf[..len]).unwrap();
+                            assert_eq!(&buf[..n], &c[off..(off + len).min(c.len())], "{path}");
+                        }
+                    })
+                })
+                .collect();
+            for r in readers {
+                r.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        for (p, _) in &pkgs {
+            if let Some(o) = p.live.try_opened() {
+                o.files.read_or_recover().check();
+                o.meta.check();
+            }
+        }
+        for (_, dir) in pkgs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

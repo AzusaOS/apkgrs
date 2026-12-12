@@ -470,6 +470,16 @@ impl RemoteFile {
         }
     }
 
+    /// Estimated memory held: the hash table and the per-block state
+    /// (verified bits, in-flight flags), besides fixed-size fields.
+    pub(crate) fn mem_size(&self) -> usize {
+        std::mem::size_of::<RemoteFile>()
+            + self.url.len()
+            + self.hashes.capacity() * 32
+            + self.verified.0.len() * 8
+            + self.lock().busy.capacity()
+    }
+
     /// Size of the squashfs image.
     pub fn data_len(&self) -> u64 {
         self.data_len
