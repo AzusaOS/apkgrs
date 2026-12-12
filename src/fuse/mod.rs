@@ -576,7 +576,7 @@ impl Server {
 
     /// Process requests with `threads` workers until the filesystem is
     /// unmounted. More workers are started while every worker is busy, up
-    /// to [`MAX_WORKERS`] (or `threads` if more), and leave once idle.
+    /// to 64 (or `threads` if more), and leave after 10 s idle.
     pub fn run(self: &Arc<Self>, threads: usize) {
         let threads = threads.max(1);
         *self.pool.lock_or_recover() = pool::Pool::new(threads, MAX_WORKERS.max(threads));
