@@ -215,6 +215,66 @@ mod tests {
         assert!(!super::mounts_at(std::path::Path::new("/")).is_empty());
         assert!(!super::is_dead_mount(std::path::Path::new("/")));
     }
+
+    /// The probe programs are well-formed 32-bit little-endian executables
+    /// for their machine, whose single loadable segment covers the whole
+    /// file and holds the entry point.
+    #[test]
+    fn probe_programs_are_well_formed() {
+        use crate::Arch;
+        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        for (arch, machine) in [(Arch::X86, 3), (Arch::Arm, 40)] {
+            let b = super::probe_program(arch).unwrap();
+            assert_eq!(&b[..4], b"\x7fELF", "{arch}");
+            assert_eq!(b[4], 1, "{arch}: ELFCLASS32");
+            assert_eq!(b[5], 1, "{arch}: little-endian");
+            assert_eq!(b[6], 1, "{arch}: EV_CURRENT");
+            assert_eq!(u16_at(&b, 16), 2, "{arch}: ET_EXEC");
+            assert_eq!(u16_at(&b, 18), machine, "{arch}: e_machine");
+            assert_eq!(u32_at(&b, 20), 1, "{arch}: e_version");
+            if arch == Arch::Arm {
+                // EABI version 5, which the kernel's EABI-only ARM needs
+                assert_eq!(u32_at(&b, 36) >> 24, 5, "{arch}: EABI");
+            }
+            assert_eq!(u16_at(&b, 40), 52, "{arch}: e_ehsize");
+            assert_eq!(u16_at(&b, 42), 32, "{arch}: e_phentsize");
+            assert_eq!(u16_at(&b, 44), 1, "{arch}: e_phnum");
+            let entry = u32_at(&b, 24);
+            let ph = u32_at(&b, 28) as usize;
+            assert!(ph + 32 <= b.len(), "{arch}: program header in the file");
+            let p = |i: usize| u32_at(&b, ph + 4 * i);
+            let (kind, offset, vaddr, filesz, memsz, flags) = (p(0), p(1), p(2), p(4), p(5), p(6));
+            assert_eq!(kind, 1, "{arch}: PT_LOAD");
+            assert_eq!(offset, 0, "{arch}: segment starts the file");
+            assert_eq!(filesz as usize, b.len(), "{arch}: segment covers the file");
+            assert!(memsz >= filesz, "{arch}: p_memsz");
+            assert_eq!(flags & 1, 1, "{arch}: executable segment");
+            assert_eq!(vaddr % 0x1000, 0, "{arch}: page-aligned segment");
+            let code = vaddr + ph as u32 + 32;
+            assert!(
+                entry >= code && entry < vaddr + filesz,
+                "{arch}: entry in the code"
+            );
+        }
+        assert!(super::probe_program(Arch::Amd64).is_none());
+    }
+
+    /// On x86_64 the i386 probe either runs (exit 0) or is refused, but it
+    /// returns either way: kernels without IA32 emulation say no, so the
+    /// answer itself isn't asserted. CI runs the probes for real.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn i386_probe_returns() {
+        let dir = std::env::temp_dir();
+        let program = super::probe_program(crate::Arch::X86).unwrap();
+        let runs = super::runs(&program, &dir);
+        eprintln!("i386 probe runs here: {runs}");
+        // the ARM probe returns too: refused (ENOEXEC), or run through a
+        // binfmt_misc emulator if one is registered
+        let arm = super::probe_program(crate::Arch::Arm).unwrap();
+        eprintln!("ARM probe runs here: {}", super::runs(&arm, &dir));
+    }
 }
 
 /// A minimal static 32-bit program for `arch` that exits with status 0:
