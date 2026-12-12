@@ -8,7 +8,8 @@
 //! kernel (`sys-kernel.linux.core`), the virtio-net and overlayfs modules
 //! (`sys-kernel.linux.modules`) and a static busybox. The output directory
 //! receives `bzImage` and `initramfs.cpio`, an uncompressed newc archive
-//! with busybox, the modules, the apkg binary as `/sbin/apkg`, the test
+//! with busybox, the modules, the apkg binary as `/sbin/apkg` (and
+//! `apkg-ctl` from the same directory as `/sbin/apkg-ctl`), the test
 //! scripts, and `/test/expected.sha256`: hashes of files read through the
 //! library, to be compared with the same files read through the mount.
 
@@ -248,6 +249,12 @@ fn main() -> Res<()> {
 
     // apkg and the test scripts
     cpio.file("/sbin/apkg", 0o755, &std::fs::read(apkg_bin)?);
+    let ctl = apkg_bin.with_file_name("apkg-ctl");
+    cpio.file(
+        "/sbin/apkg-ctl",
+        0o755,
+        &std::fs::read(&ctl).map_err(|e| format!("{}: {e}", ctl.display()))?,
+    );
     cpio.file("/init", 0o755, &std::fs::read(vmdir.join("init.sh"))?);
     cpio.file(
         "/test/tests.sh",

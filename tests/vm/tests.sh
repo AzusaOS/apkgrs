@@ -41,7 +41,8 @@ echo "kernel $(uname -r), apkg $(apkg -version)"
 apkg -no_self_update -no_ctrl -data $DATA -base /pkg -cache_days 0.0001 > $LOG 2>&1 &
 check "root: mounted $M" wait_for 120 mounted $M
 mounted $M || end
-check "root: listing the root is refused (as in the Go daemon)" sh -c "! ls $M"
+# it opens (for apkg-ctl's ioctls), but lists nothing: reading it fails
+check "root: listing the root shows nothing" sh -c "[ -z \"\$(ls -A $M 2>/dev/null)\" ]"
 check "root: ld.so.cache served" sh -c "[ -s $M/ld.so.cache ]"
 check "root: partial name is a symlink" sh -c "[ \"\$(readlink $M/$PKG0_SHORT)\" = $PKG0 ]"
 check "root: unknown name is ENOENT" sh -c "! ls $M/no.such.package.linux.amd64"
@@ -53,6 +54,17 @@ check "root: file contents (4 parallel readers, cold page cache)" sh -c '
     r=0; for p in $pids; do wait $p || r=1; done; exit $r'
 check "root: run python from the mount" sh -c "[ \"\$($M/dev-lang.python.core/bin/python3 -c 'print(6*7)')\" = 42 ]"
 check "root: package cache files exist" sh -c "[ -s $DATA/main/$PKG0_CACHE ] && [ -s $DATA/main/$PKG1_CACHE ]"
+
+# ---- queries (apkg-ctl, ioctls on the mount) -------------------------------
+TAB=$(printf '\t')
+check "ctl: packages, current version" sh -c "apkg-ctl packages $PKG0_SHORT | grep -q '^$PKG0$TAB.*${TAB}current$TAB'"
+check "ctl: provides" sh -c "apkg-ctl provides bin/busybox | grep -q '${TAB}sys-apps.busybox.core\.'"
+check "ctl: nothing provides it, exit 1" sh -c "apkg-ctl provides bin/no-such-command; [ \$? = 1 ]"
+check "ctl: ls one level" sh -c "apkg-ctl ls -d '' | cut -f1 | grep -qx bin/"
+check "ctl: ls recursive" sh -c "apkg-ctl ls bin/busy | cut -f1 | grep -qx bin/busybox"
+check "ctl: the any databases were loaded" sh -c "apkg-ctl databases | grep -q '^any.any${TAB}main$TAB'"
+check "ctl: primary database listed" sh -c "apkg-ctl databases | grep -q '^linux.amd64${TAB}main$TAB.*${TAB}primary$'"
+check "ctl: unknown platform refused" sh -c "apkg-ctl -platform linux.vax packages; [ \$? = 2 ]"
 
 # ---- graceful restart -----------------------------------------------------
 echo "step: restart setup"
@@ -137,6 +149,7 @@ apkg -no_self_update -no_ctrl -data $DATA -base /pkg > $LOG 2>&1 &
 ovmounted() { grep -q " $M overlay" /proc/mounts && mounted $RO; }
 check "overlay: FUSE on $RO, overlay on $M" wait_for 120 ovmounted
 check "overlay: file contents" sha256sum -c -s /test/expected.sha256
+check "overlay: apkg-ctl asks $RO under the overlay" sh -c "apkg-ctl packages $PKG0_SHORT | grep -q '^$PKG0$TAB'"
 PID=$(apkg_pid 0)
 kill -KILL "$PID"; wait "$PID" 2>/dev/null
 check "sigkill: FUSE mount left dead" sh -c "! stat $RO > /dev/null 2>&1"
