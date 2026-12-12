@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/AzusaOS/apkgrs/compare/v0.0.11...v0.0.12) - 2026-12-12
+
+### Other
+
+- include the 32-bit platform's libraries when it runs
+- the root opens but lists nothing; test apkg-ctl
+- Queries per platform database; a databases ioctl
+- make the ioctl handler public (handle_ioctl)
+- Queries on provided files and packages through ioctls; apkg-ctl
+- Fail fast while the repository is unreachable; no cache cleanup then
+
 ### Added
 
 - Queries on provided files and packages, answered by the daemon through
