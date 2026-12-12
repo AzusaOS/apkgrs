@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `curl -fsSL https://azusaos.github.io/apkgrs/install.sh | sh` installs
   the latest daemon and starts it as a systemd or OpenRC service.
 
+### Fixed
+
+- The merged `ld.so.cache` points each library at its newest package.
+  Candidates were taken in byte order of their paths, so an older
+  version that sorted later won (lz4 1.9.4 over 1.11.1, ffmpeg 7.1 over
+  7.1.6). They are now compared in version order.
+
 ## [0.0.10](https://github.com/AzusaOS/apkgrs/compare/v0.0.9...v0.0.10) - 2026-12-10
 
 ### Other

@@ -800,6 +800,51 @@ mod tests {
     }
 
     /// An index as versions before format 3 wrote it.
+    /// A `libs` package record whose metadata carries an ld.so.cache.
+    fn lib_rec(name: &str, h: u8, soname: &str) -> PackageRecord {
+        let cache = ldcache::build(&[lib(soname, &format!("/pkg/main/{name}/lib64/{soname}"))]);
+        let meta = format!(
+            "{{\"full_name\":\"{name}\",\"ld.so.cache\":\"{}\"}}",
+            crate::base64::encode_std(&cache)
+        );
+        PackageRecord {
+            meta: meta.into_bytes(),
+            ..rec(name, h)
+        }
+    }
+
+    #[test]
+    fn an_update_brings_its_libraries() {
+        let dir = std::env::temp_dir().join(format!("apkg-store-ldso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::load(dir.join("main.linux.amd64.apkgdb"));
+        let old = "app-arch.lz4.libs.1.9.4.linux.amd64";
+        let new = "app-arch.lz4.libs.1.11.1.linux.amd64";
+        s.merge_and_save(
+            "20200101000000",
+            vec![lib_rec(old, 1, "liblz4.so.1")],
+            PinUpdate::Merge(vec![]),
+        )
+        .unwrap();
+        // entries are loaded lazily: load them before the update
+        let paths = |s: &Store| {
+            s.ldso_entries()
+                .map(|e| e.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&s), [format!("/pkg/main/{old}/lib64/liblz4.so.1")]);
+        s.merge_and_save(
+            "20200102000000",
+            vec![lib_rec(new, 2, "liblz4.so.1")],
+            PinUpdate::Merge(vec![]),
+        )
+        .unwrap();
+        let got = paths(&s);
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&format!("/pkg/main/{new}/lib64/liblz4.so.1")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn write_v2(file: &Path, recs: &[PackageRecord], libs: &[ldcache::Entry], pins: &[Pin]) {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);

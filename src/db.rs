@@ -503,21 +503,12 @@ impl Db {
     fn build_ldso(&self, sub: &SubDb) -> Vec<u8> {
         let store = sub.store.read_or_recover();
         let unsigned = self.shared.unsigned.lock_or_recover();
-        // one entry per (soname, flags); entries are visited in target path
-        // order and the last one wins (collecting into a map keeps the last
-        // of equal keys); unsigned images override: their libraries come
-        // last
-        let uniq: BTreeMap<(&str, i32), &ldcache::Entry> = store
-            .ldso_entries()
-            .chain(
-                unsigned
-                    .by_archos
-                    .get(&sub.archos)
-                    .into_iter()
-                    .flat_map(|m| m.values().flat_map(|img| &img.ldso)),
-            )
-            .map(|e| ((e.key.as_str(), e.flags), e))
-            .collect();
+        let unsigned_entries = unsigned
+            .by_archos
+            .get(&sub.archos)
+            .into_iter()
+            .flat_map(|m| m.values().flat_map(|img| &img.ldso));
+        let uniq = newest_libs(store.ldso_entries(), unsigned_entries);
         let mut entries: Vec<&ldcache::Entry> = uniq.into_values().collect();
         ldcache::sort(&mut entries);
         crate::log!(
@@ -1190,10 +1181,110 @@ fn read_unsigned(path: &Path) -> Result<(u32, Vec<ldcache::Entry>)> {
     Ok((inodes, ldso))
 }
 
+/// One entry per (soname, flags), so 32-bit and 64-bit libraries of the same
+/// name both stay. Among the candidates for one, the newest package wins:
+/// targets are compared in version order (`…lz4.libs.1.11.1…` over
+/// `…lz4.libs.1.9.4…`), not byte order. A library from an unsigned image
+/// overrides every signed one.
+fn newest_libs<'a>(
+    signed: impl Iterator<Item = &'a ldcache::Entry>,
+    unsigned: impl Iterator<Item = &'a ldcache::Entry>,
+) -> BTreeMap<(&'a str, i32), &'a ldcache::Entry> {
+    fn pick<'a>(
+        map: &mut BTreeMap<(&'a str, i32), &'a ldcache::Entry>,
+        entries: impl Iterator<Item = &'a ldcache::Entry>,
+    ) {
+        for e in entries {
+            map.entry((e.key.as_str(), e.flags))
+                .and_modify(|old| {
+                    if crate::collate::natural_cmp(&e.value, &old.value).is_gt() {
+                        *old = e;
+                    }
+                })
+                .or_insert(e);
+        }
+    }
+    let mut libs = BTreeMap::new();
+    pick(&mut libs, signed);
+    let mut over = BTreeMap::new();
+    pick(&mut over, unsigned);
+    libs.extend(over);
+    libs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::osarch::{Arch, Os};
+
+    fn lib(key: &str, flags: i32, pkg: &str) -> ldcache::Entry {
+        ldcache::Entry {
+            flags,
+            key: key.into(),
+            value: format!("/pkg/main/{pkg}/lib64/{key}"),
+            os_version: 0,
+            hwcap: 0,
+        }
+    }
+
+    fn picked(signed: &[ldcache::Entry], unsigned: &[ldcache::Entry]) -> Vec<String> {
+        newest_libs(signed.iter(), unsigned.iter())
+            .into_values()
+            .map(|e| e.value.clone())
+            .collect()
+    }
+
+    #[test]
+    fn ldso_keeps_the_newest_version() {
+        // byte order would pick the first of each pair
+        for (old, new) in [
+            ("app-arch.lz4.libs.1.9.4", "app-arch.lz4.libs.1.11.1"),
+            (
+                "dev-libs.libxml2.libs.2.9.14",
+                "dev-libs.libxml2.libs.2.12.5",
+            ),
+            (
+                "media-video.ffmpeg.libs.7.1",
+                "media-video.ffmpeg.libs.7.1.6",
+            ),
+            ("x11-libs.libX11.libs.1.8.7", "x11-libs.libX11.libs.1.8.10"),
+        ] {
+            let old = format!("{old}.linux.amd64");
+            let new = format!("{new}.linux.amd64");
+            let want = vec![format!("/pkg/main/{new}/lib64/liba.so.1")];
+            let a = [lib("liba.so.1", 0x303, &old), lib("liba.so.1", 0x303, &new)];
+            assert_eq!(picked(&a, &[]), want);
+            let b = [lib("liba.so.1", 0x303, &new), lib("liba.so.1", 0x303, &old)];
+            assert_eq!(picked(&b, &[]), want);
+        }
+    }
+
+    #[test]
+    fn ldso_keeps_each_flavor_and_unsigned_wins() {
+        let signed = [
+            lib("libz.so.1", 0x303, "sys-libs.zlib.libs.1.3.1.linux.amd64"),
+            lib("libz.so.1", 0x003, "sys-libs.zlib.libs.1.3.1.linux.386"),
+        ];
+        assert_eq!(picked(&signed, &[]).len(), 2);
+        // an older unsigned image still overrides
+        let unsigned = [lib(
+            "libz.so.1",
+            0x303,
+            "sys-libs.zlib.libs.1.2.linux.amd64",
+        )];
+        let got = picked(&signed, &unsigned);
+        assert!(
+            got.contains(
+                &"/pkg/main/sys-libs.zlib.libs.1.2.linux.amd64/lib64/libz.so.1".to_string()
+            )
+        );
+        assert!(
+            got.contains(
+                &"/pkg/main/sys-libs.zlib.libs.1.3.1.linux.386/lib64/libz.so.1".to_string()
+            )
+        );
+        assert_eq!(got.len(), 2);
+    }
 
     #[test]
     fn inode_state_roundtrip() {
