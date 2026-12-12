@@ -105,6 +105,9 @@ pub struct Store {
     packages: Vec<StoredPackage>,
     /// collated name → index in `packages`
     by_name: BTreeMap<Vec<u8>, usize>,
+    /// full name → index in `packages`, for exact lookups (the most
+    /// frequent ones: every path under a package root starts with one)
+    exact: HashMap<Box<str>, usize>,
     by_hash: HashMap<[u8; 32], usize>,
     /// Where the ld.so.cache entries are: they are decoded on first use,
     /// most users of the library never need them.
@@ -386,6 +389,11 @@ impl Store {
                 sum: c.take(32)?.try_into().unwrap(),
             });
         }
+        st.exact = st
+            .by_name
+            .values()
+            .map(|&i| (st.packages[i].name.as_str().into(), i))
+            .collect();
         if format >= 2 {
             let n = c.u32_be()?;
             for _ in 0..n {
@@ -417,9 +425,7 @@ impl Store {
 
     /// Exact lookup by full name.
     pub fn get(&self, name: &str) -> Option<&StoredPackage> {
-        self.by_name
-            .get(Key::of(&[name]).as_bytes())
-            .map(|&i| &self.packages[i])
+        self.exact.get(name).map(|&i| &self.packages[i])
     }
 
     /// Lookup by header hash.
