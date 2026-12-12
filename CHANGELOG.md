@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `apkg::fuse::probe_program` and the `probe` example write the 32-bit
+  probe programs the daemon runs to decide whether a 32-bit platform's
+  libraries go in `ld.so.cache`. CI now runs them for real: the i386 one
+  natively, the ARM one under qemu and natively on an arm64 runner.
+
 - `APKG_IOC_STATUS` and `apkg-ctl status`: the running daemon's version,
   build date, platform, database, channel, repository URL and whether the
   repository is reachable, as key/value pairs. The library has
