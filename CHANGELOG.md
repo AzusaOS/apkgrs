@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Control socket hardened against abusive callers: capped concurrent
+  connections, bounded request size and an overall time limit per request,
+  rate-limited UDP `DISCOVER` replies, cached `?action=list` bodies, and
+  `?sub=` no longer retries a missing platform's database on every request
+  (once per 10 minutes).
+
 ## [0.0.12](https://github.com/AzusaOS/apkgrs/compare/v0.0.11...v0.0.12) - 2026-12-12
 
 ### Other

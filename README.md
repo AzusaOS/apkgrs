@@ -82,7 +82,13 @@ uses this after installing a newer build. It checks `azusa.apkg.core` hourly,
 and only installs binaries built from this project with a newer build date. The control socket listens on TCP and UDP port
 100 (10000 for users). `GET /apkgdb/main` returns the status (database and daemon versions), `?action=list`
 lists packages, and `?sub=linux.arm64` selects another platform. A UDP
-`DISCOVER` datagram is answered with `tcp/<port>`.
+`DISCOVER` datagram is answered with `tcp/<port>`. The control socket limits
+what any caller can make the daemon spend: at most 32 connections at once
+(more get `503`), a request head of at most 16 KiB (8 KiB request line, 64
+header lines; `400`/`431` otherwise) received within 10 s (`408`), and
+responses sent within 30 s. `DISCOVER` is answered at most 50 times per
+second (bursts of 100). `?sub=` loads a platform not loaded yet at most once
+per 10 minutes (`503` in between).
 
 ### Without network
 
