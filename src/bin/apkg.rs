@@ -880,7 +880,11 @@ impl Drop for ConnSlot {
 /// Answers 503 without blocking the accepting thread, and closes.
 fn reject_busy(mut s: TcpStream) {
     if s.set_nonblocking(true).is_ok() {
+        // discard what has already arrived: closing with unread data
+        // resets the connection, which can lose the answer
+        let _ = s.read(&mut [0u8; 4096]);
         let _ = s.write(BUSY_RESPONSE);
+        let _ = s.shutdown(std::net::Shutdown::Write);
     }
 }
 
@@ -1342,5 +1346,300 @@ mod tests {
             None
         );
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    // ---- control socket ----
+
+    fn test_limits() -> CtrlLimits {
+        CtrlLimits {
+            max_conns: 2,
+            max_line: 100,
+            max_headers: 4,
+            max_head: 300,
+            head_deadline: Duration::from_millis(300),
+            write_deadline: Duration::from_secs(5),
+        }
+    }
+
+    /// Endless stream of `byte`, counting what was read.
+    struct Endless {
+        byte: u8,
+        read: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(self.byte);
+            self.read += buf.len();
+            Ok(buf.len())
+        }
+    }
+
+    impl TimedRead for Endless {
+        fn set_read_timeout(&self, _: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TimedRead for std::io::Cursor<Vec<u8>> {
+        fn set_read_timeout(&self, _: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn head(s: &str) -> Result<String, Reject> {
+        let lim = test_limits();
+        let mut c = std::io::Cursor::new(s.as_bytes().to_vec());
+        read_head(&mut c, &lim, Instant::now() + lim.head_deadline)
+    }
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn oversize_request_line_is_rejected_after_a_bounded_read() {
+        let lim = test_limits();
+        let mut r = Endless {
+            byte: b'A',
+            read: 0,
+        };
+        assert_eq!(read_head(&mut r, &lim, far()), Err(Reject::LineTooLong));
+        assert!(r.read <= lim.max_head, "read {} bytes", r.read);
+        // with the production limits too
+        let mut r = Endless {
+            byte: b'A',
+            read: 0,
+        };
+        assert_eq!(
+            read_head(&mut r, &CTRL_LIMITS, far()),
+            Err(Reject::LineTooLong)
+        );
+        assert!(r.read <= CTRL_LIMITS.max_head);
+        // an endless header line
+        let mut c = std::io::Cursor::new(b"GET / HTTP/1.1\r\n".to_vec());
+        c.get_mut().extend(std::iter::repeat_n(b'h', 1000));
+        assert_eq!(read_head(&mut c, &lim, far()), Err(Reject::HeadTooLarge));
+        // a run of newlines is an empty request line, then the end of
+        // the head: answered (404) without reading on
+        let mut r = Endless {
+            byte: b'\n',
+            read: 0,
+        };
+        assert_eq!(read_head(&mut r, &lim, far()), Ok(String::new()));
+        assert!(r.read <= lim.max_head);
+    }
+
+    #[test]
+    fn header_count_and_head_size_are_limited() {
+        let req = "GET /apkgdb/main?action=list HTTP/1.1\r\n";
+        let h = |n: usize| (0..n).map(|i| format!("H{i}: v\r\n")).collect::<String>();
+        assert_eq!(
+            head(&format!("{req}{}\r\n", h(4))),
+            Ok("GET /apkgdb/main?action=list HTTP/1.1".into())
+        );
+        assert_eq!(
+            head(&format!("{req}{}\r\n", h(5))),
+            Err(Reject::HeadTooLarge)
+        );
+        // few lines, each within max_line, but too large together
+        let long = format!("X: {}\r\n", "v".repeat(90));
+        assert_eq!(
+            head(&format!("{req}{long}{long}{long}\r\n")),
+            Err(Reject::HeadTooLarge)
+        );
+        // bare LF line ends, and a head cut short, are served as before
+        assert_eq!(
+            head("GET / HTTP/1.0\nA: b\n\n"),
+            Ok("GET / HTTP/1.0".into())
+        );
+        assert_eq!(head("GET / HTTP/1.0\r\n"), Ok("GET / HTTP/1.0".into()));
+        assert_eq!(head("GET /"), Ok("GET /".into()));
+        assert_eq!(head(""), Err(Reject::Closed));
+    }
+
+    #[test]
+    fn slow_client_hits_the_overall_deadline() {
+        let lim = test_limits();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut c = TcpStream::connect(addr).unwrap();
+                // one byte every 50 ms: each read is well within the
+                // deadline, the head never is
+                for b in b"GET / HTTP/1.1\r\nX-Slow: ".iter().cycle() {
+                    if stop.load(Ordering::SeqCst) || c.write_all(&[*b]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let mut out = String::new();
+                let _ = c.read_to_string(&mut out);
+                out
+            })
+        };
+        let (s, _) = l.accept().unwrap();
+        let t = Instant::now();
+        handle_conn(s, &lim, &|_: &str, _: &str| ("200 OK", "ok\n".to_string()));
+        let took = t.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        assert!(took >= lim.head_deadline, "{took:?}");
+        assert!(took < lim.head_deadline * 3, "{took:?}");
+        let out = client.join().unwrap();
+        assert!(out.starts_with("HTTP/1.1 408 "), "{out:?}");
+    }
+
+    fn get(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    fn wait_for(what: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !what() {
+            assert!(t.elapsed() < Duration::from_secs(5), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn connections_over_the_cap_are_turned_away() {
+        let lim = CtrlLimits {
+            head_deadline: Duration::from_secs(5),
+            ..test_limits()
+        };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<Handler> = Arc::new(|m: &str, t: &str| ("200 OK", format!("{m} {t}\n")));
+        {
+            let active = active.clone();
+            std::thread::spawn(move || serve_tcp(l, lim, active, handler));
+        }
+        let ok = get(addr, "HEAD /x HTTP/1.1\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok:?}");
+        assert!(ok.contains("Content-Length: 8\r\n") && ok.ends_with("\r\n\r\n"));
+        wait_for(|| active.load(Ordering::SeqCst) == 0);
+        // two idle connections take every place
+        let idle: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        wait_for(|| active.load(Ordering::SeqCst) == 2);
+        // (the 503 may be lost to a reset when a request is already
+        // waiting unread, so this caller sends nothing)
+        let busy = get(addr, "");
+        assert_eq!(busy.as_bytes(), BUSY_RESPONSE);
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+        drop(idle);
+        wait_for(|| active.load(Ordering::SeqCst) == 0);
+        let ok = get(addr, "GET /x HTTP/1.1\r\n\r\n");
+        assert!(ok.ends_with("\r\n\r\nGET /x\n"), "{ok:?}");
+    }
+
+    #[test]
+    fn discover_replies_are_rate_limited() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(100.0, t0);
+        // a burst of 100, then nothing at the same instant
+        assert_eq!((0..1000).filter(|_| b.take(t0, 50.0, 100.0)).count(), 100);
+        // 50 per second after that, however many are asked for
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!((0..1000).filter(|_| b.take(t1, 50.0, 100.0)).count(), 50);
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!((0..1000).filter(|_| b.take(t2, 50.0, 100.0)).count(), 5);
+        // an idle hour refills only up to the burst
+        let t3 = t2 + Duration::from_secs(3600);
+        assert_eq!((0..1000).filter(|_| b.take(t3, 50.0, 100.0)).count(), 100);
+        // time going backwards gives nothing
+        assert!(!b.take(t0, 50.0, 100.0));
+    }
+
+    #[test]
+    fn sub_loads_are_throttled_per_platform() {
+        let t0 = Instant::now();
+        let mut t = Throttle::new(Duration::from_secs(600));
+        assert!(t.try_now(1, t0));
+        assert!(!t.try_now(1, t0 + Duration::from_secs(599)));
+        assert!(t.try_now(2, t0 + Duration::from_secs(1)));
+        assert!(t.try_now(1, t0 + Duration::from_secs(600)));
+        assert!(!t.try_now(1, t0 + Duration::from_secs(601)));
+    }
+
+    /// A minimal squashfs image at `path`.
+    fn squashfs(path: &Path) {
+        use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
+        let mut dev = fstool::block::FileBackend::create(path, 1 << 20).unwrap();
+        let mut sq = Squashfs::format(&mut dev, &FormatOpts::default()).unwrap();
+        let dir = EntryMeta {
+            mode: 0o755,
+            ..EntryMeta::default()
+        };
+        sq.create_dir(&mut dev, "/bin", dir, Vec::new()).unwrap();
+        sq.flush(&mut dev).unwrap();
+    }
+
+    /// An offline database serving the unsigned images in `<dir>/unsigned`.
+    fn unsigned_db(name: &str) -> (Db, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("apkg-ctrl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let unsigned = dir.join("unsigned");
+        std::fs::create_dir_all(&unsigned).unwrap();
+        let mut cfg = Config::new("main", dir.join("data"));
+        cfg.offline = true;
+        cfg.unsigned = Some(unsigned.clone());
+        for n in ["b.1.0", "a.2.0", "a.10.0"] {
+            squashfs(&unsigned.join(format!("test.{n}.{}.squashfs", cfg.archos)));
+        }
+        (Db::open(cfg).unwrap(), unsigned)
+    }
+
+    #[test]
+    fn list_cache_serves_the_same_body() {
+        let (db, unsigned) = unsigned_db("list");
+        let ctrl = Ctrl::new(db.clone());
+        let uncached = || render_list(&db.list_unsigned(), &db.primary().list());
+        let (status, first) = ctrl.route("GET", "/apkgdb/main?action=list");
+        assert_eq!(status, "200 OK");
+        assert_eq!(first, uncached());
+        assert_eq!(first.lines().count(), 3, "{first:?}");
+        assert_eq!(ctrl.route("GET", "/apkgdb/main?action=list").1, first);
+        assert_eq!(ctrl.list(&db.primary()), first);
+        // a new image is listed once the directory is scanned again
+        squashfs(&unsigned.join(format!("test.c.1.{}.squashfs", db.archos())));
+        std::thread::sleep(Duration::from_millis(1100));
+        let second = ctrl.route("GET", "/apkgdb/main?action=list").1;
+        assert_eq!(second, uncached());
+        assert_eq!(second.lines().count(), 4, "{second:?}");
+    }
+
+    #[test]
+    fn routes_answer_as_before() {
+        let (db, _) = unsigned_db("route");
+        let ctrl = Ctrl::new(db);
+        assert_eq!(
+            ctrl.route("GET", "/"),
+            (
+                "200 OK",
+                "apkg control channel\n\napkgdb: db related endpoints\n".into()
+            )
+        );
+        assert_eq!(ctrl.route("POST", "/").0, "405 Method Not Allowed");
+        assert_eq!(ctrl.route("GET", "/nope").0, "404 Not Found");
+        assert_eq!(ctrl.route("GET", "/apkgdb/other").0, "404 Not Found");
+        let (status, body) = ctrl.route("HEAD", "/apkgdb/main");
+        assert_eq!(status, "200 OK");
+        assert!(
+            body.starts_with("APKGDB STATUS\n\nName: main\n"),
+            "{body:?}"
+        );
+        assert_eq!(
+            ctrl.route("GET", "/apkgdb/main?sub=nope").0,
+            "400 Bad Request"
+        );
     }
 }
