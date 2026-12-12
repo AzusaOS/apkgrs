@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Looking up `name.os.arch` for a platform the repository has no database
+  for, or querying it by ioctl, no longer downloads anything each time: the
+  failure is remembered for 10 minutes (30 seconds if the repository was
+  unreachable or answered a server error), and the hourly update retries.
+  Concurrent first lookups of a platform download it once.
+- Memory no longer grows with every package ever looked up: idle packages
+  are released by the idle unloader and rebuilt on use, with the same inode
+  numbers.
+- Lookups are faster (exact names through a hash map, no allocation for
+  partial names and pins, no lock for the primary database), and a page of
+  an `apkg-ctl` listing costs a bounded amount of work (up to 70× less for
+  prefixed package listings).
+
 - Parallel lookups and reads inside a package no longer serialize on
   locks: warm `stat` and small reads scale with threads (about 6–10× at 8
   threads), and a file's fragment block is located once.
