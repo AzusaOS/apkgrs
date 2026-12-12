@@ -689,6 +689,7 @@ impl Server {
             abi::FLUSH => Self::err(h, ENOSYS),
             abi::STATFS => self.statfs(h),
             abi::ACCESS => self.access(h, body),
+            abi::IOCTL => self.ioctl(h, body),
             abi::SETATTR
             | abi::SYMLINK
             | abi::MKNOD
@@ -705,6 +706,36 @@ impl Server {
             | abi::FALLOCATE
             | abi::COPY_FILE_RANGE => Self::err(h, EROFS),
             _ => Self::err(h, ENOSYS),
+        }
+    }
+
+    /// The apkg queries (see [`crate::provides`]), on any inode. Only
+    /// "restricted" ioctls reach a FUSE filesystem: the kernel copies in
+    /// and out exactly the size encoded in the request number.
+    fn ioctl(&self, h: &InHeader, body: &[u8]) -> Option<Vec<u8>> {
+        use crate::provides;
+        const ENOTTY: i32 = 25;
+        // struct fuse_ioctl_in: fh, flags, cmd, arg, in_size, out_size
+        let (Some(cmd), Some(in_size), Some(out_size)) =
+            (u32_at(body, 12), u32_at(body, 24), u32_at(body, 28))
+        else {
+            return Self::err(h, EINVAL);
+        };
+        let (dir, ty, nr) = (cmd >> 30, (cmd >> 8) & 0xff, (cmd & 0xff) as u8);
+        if ty != u32::from(provides::IOC_TYPE) || dir != 3 {
+            return Self::err(h, ENOTTY);
+        }
+        let Some(input) = body.get(32..32 + in_size as usize) else {
+            return Self::err(h, EINVAL);
+        };
+        match provides::serve(&self.db, nr, input, out_size as usize) {
+            Ok(data) => {
+                // struct fuse_ioctl_out: result, flags, in_iovs, out_iovs
+                let mut out = Out::new();
+                out.u32(0).u32(0).u32(0).u32(0).bytes(&data);
+                Self::ok(h, &out.0)
+            }
+            Err(errno) => Self::err(h, errno),
         }
     }
 
@@ -971,8 +1002,13 @@ impl Server {
 
     fn opendir(&self, h: &InHeader) -> Option<Vec<u8>> {
         match self.db.node(h.nodeid) {
-            // the package root cannot be listed
-            Ok(Node::Root) => Self::err(h, EPERM),
+            // The package root opens, for the ioctl queries, but cannot be
+            // listed: READDIR refuses it.
+            Ok(Node::Root) => {
+                let mut out = Out::new();
+                out.u64(0).u32(0).u32(0);
+                Self::ok(h, &out.0)
+            }
             Ok(Node::InPackage(p, local)) => match p.node_attr(local) {
                 Ok(a) if a.kind == FileKind::Dir => {
                     let mut out = Out::new();

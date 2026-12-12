@@ -7,8 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Queries on provided files and packages, answered by the daemon through
+  ioctls on its mount (protocol in `docs/ioctl.md`), without network:
+  which packages provide a path (`bin/python3`), the provided paths under
+  a prefix, recursively or one level at a time (like S3's delimiter), and
+  the packages whose name starts with a prefix, current versions only or
+  all. Each answer has the mode and size of the file, and whether it comes
+  from the version the package name resolves to.
+- `apkg-ctl`, shipped with the daemon, runs those queries for scripts
+  (`apkg-ctl provides bin/bash`, `apkg-ctl ls -d man/`,
+  `apkg-ctl packages -a dev-lang.python`). The install script installs it.
+- The library has `Db::provided`, `Db::list_provided` and
+  `Db::list_packages`, and `apkg::provides` has the protocol and a client.
+- The local index (format 4) keeps every provided path; older indexes are
+  converted once.
+
+  Packages converted by the Go tools list no symlinks in `provides`
+  (`bin/python3`): those are found once the packages are reconverted.
+
 ### Changed
 
+- `/pkg/main` can be opened (for the queries); it still cannot be listed.
 - When the repository can't be reached, downloads fail at once for 30
   seconds instead of each waiting up to 30 seconds for its connection to
   time out; then the next download tries again. Cached data is served as

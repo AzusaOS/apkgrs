@@ -71,6 +71,7 @@ mod ldcache;
 mod osarch;
 mod package;
 mod pkgfile;
+pub mod provides;
 mod remote;
 mod sig;
 mod store;
@@ -96,6 +97,7 @@ pub use http::{Fetcher, Response};
 pub use json::Value as JsonValue;
 pub use osarch::{Arch, ArchOs, Os};
 pub use package::{Attr, DirEntry, FileKind, Package};
+pub use provides::Provided;
 
 /// Internals shared with the binaries, examples and tests of this package.
 /// Not part of the public API: anything here may change in any release.

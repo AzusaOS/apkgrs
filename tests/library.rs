@@ -198,6 +198,19 @@ fn unsigned_images_are_served_offline_and_win() {
             "test.hello.core.1.10.linux.amd64"
         ]
     );
+    // listed like repository packages, the latest one current
+    let names = |all| {
+        db.list_packages("test.", "", all, 100)
+            .into_iter()
+            .map(|p| (p.name, p.current, p.unsigned))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(false),
+        [("test.hello.core.1.10.linux.amd64".to_string(), true, true)]
+    );
+    assert_eq!(names(true).len(), 2);
+    assert!(!names(true)[0].1);
     // a prefix links to the latest version (1.10 > 1.0, numerically)
     let p = db.find("test.hello.core").unwrap();
     assert_eq!(p.name(), "test.hello.core.1.10.linux.amd64");

@@ -721,24 +721,224 @@ impl Db {
                 self.instantiate(&store, p, sub.archos, None)?,
             ));
         }
-        // a pin on the active channel constrains the version
-        let channel = self.channel();
-        if channel != LATEST_CHANNEL
-            && let Some(pin) = store.pin(&channel, name)
-        {
-            if let Some(p) = store.latest_with_prefix(&format!("{name}.{pin}")) {
-                return Ok(Lookup::PackageLink(
-                    self.instantiate(&store, p, sub.archos, None)?,
-                ));
-            }
-            crate::log!(
-                "apkgdb: warning: pinned version {pin:?} for {name:?} not found, falling back to latest"
-            );
-        }
-        let p = store.latest_with_prefix(name).ok_or(Error::NotFound)?;
+        let p = resolve(&store, &self.channel(), name, true).ok_or(Error::NotFound)?;
         Ok(Lookup::PackageLink(
             self.instantiate(&store, p, sub.archos, None)?,
         ))
+    }
+
+    // ---- provided paths ---------------------------------------------------
+
+    /// The packages that provide `path` (e.g. `bin/python3`), best first,
+    /// from the primary database's index; empty when none does.
+    ///
+    /// Packages are grouped by name without version
+    /// (`dev-lang.python.core`). In each group, the version that name
+    /// resolves to (pins included) is used when it has the path, else the
+    /// newest version that does. Groups whose resolved version has the
+    /// path come first, then by name.
+    pub fn provided(&self, path: &str) -> Result<Vec<crate::Provided>> {
+        let sub = self.primary();
+        let store = sub.store.read_or_recover();
+        let Some(t) = store.provides() else {
+            return Ok(Vec::new());
+        };
+        Ok(match t.find(path) {
+            Some(i) => self.choose(&store, path, &t.entries(i)),
+            None => Vec::new(),
+        })
+    }
+
+    /// Every provided path starting with `prefix`, in byte order, with its
+    /// best provider (see [`Db::provided`]); at most `limit` of them,
+    /// starting after the path `after` (empty: from the start), to resume
+    /// a listing.
+    ///
+    /// With `collapse`, a path going on past the next `/` after `prefix`
+    /// is cut there and listed once as a directory (mode `S_IFDIR`, no
+    /// package): `man/` lists `man/man1/`, `man/man3/`, ...
+    pub fn list_provided(
+        &self,
+        prefix: &str,
+        after: &str,
+        collapse: bool,
+        limit: usize,
+    ) -> Vec<crate::Provided> {
+        use crate::provides::{S_IFDIR, past_dir};
+        let sub = self.primary();
+        let store = sub.store.read_or_recover();
+        let Some(t) = store.provides() else {
+            return Vec::new();
+        };
+        let mut i = t.lower_bound(prefix);
+        if !after.is_empty() {
+            let resume = if after.ends_with('/') {
+                t.lower_bound(&past_dir(after))
+            } else {
+                t.upper_bound(after)
+            };
+            i = i.max(resume);
+        }
+        let mut out = Vec::new();
+        while i < t.len() && out.len() < limit {
+            let path = t.path(i);
+            let Some(rest) = path.strip_prefix(prefix) else {
+                break;
+            };
+            if collapse && let Some(k) = rest.find('/') {
+                let dir = &path[..prefix.len() + k + 1];
+                out.push(crate::Provided {
+                    path: dir.to_string(),
+                    package: String::new(),
+                    mode: S_IFDIR | 0o755,
+                    size: 0,
+                    symlink: None,
+                    current: true,
+                });
+                i = t.lower_bound(&past_dir(dir));
+                continue;
+            }
+            if let Some(best) = self.choose(&store, path, &t.entries(i)).into_iter().next() {
+                out.push(best);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Packages of the primary database whose full name starts with
+    /// `prefix`, in version order, starting after the name `after` (empty:
+    /// from the start), at most `limit` of them; unsigned images included.
+    /// Unless `all`, only the current version of each package (see
+    /// [`PackageInfo::current`](crate::provides::PackageInfo::current)).
+    pub fn list_packages(
+        &self,
+        prefix: &str,
+        after: &str,
+        all: bool,
+        limit: usize,
+    ) -> Vec<crate::provides::PackageInfo> {
+        use crate::provides::PackageInfo;
+        let channel = self.channel();
+        let after_key = collated_version(after);
+        let wanted = |name: &str| {
+            name.starts_with(prefix) && (after.is_empty() || collated_version(name) > after_key)
+        };
+        // unsigned images win for their name and every prefix of it, the
+        // latest of several
+        let unsigned: Vec<(String, u64)> = {
+            self.scan_unsigned();
+            let st = self.shared.unsigned.lock_or_recover();
+            st.by_archos
+                .get(&self.shared.cfg.archos)
+                .map(|m| {
+                    m.iter()
+                        .map(|(n, img)| (n.clone(), img.pkg.size()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut newest_unsigned: HashMap<&str, &str> = HashMap::new();
+        for (n, _) in &unsigned {
+            let e = newest_unsigned.entry(unversioned(n)).or_insert(n);
+            if collated_version(n) > collated_version(e) {
+                *e = n;
+            }
+        }
+        let mut out: Vec<PackageInfo> = unsigned
+            .iter()
+            .filter(|(n, _)| wanted(n))
+            .map(|(n, size)| PackageInfo {
+                name: n.clone(),
+                base: unversioned(n).to_string(),
+                size: *size,
+                current: newest_unsigned.get(unversioned(n)) == Some(&n.as_str()),
+                unsigned: true,
+            })
+            .filter(|p| all || p.current)
+            .collect();
+        let sub = self.primary();
+        let store = sub.store.read_or_recover();
+        let mut signed = 0;
+        for p in store.packages_after(after) {
+            if signed >= limit {
+                break;
+            }
+            if !p.name.starts_with(prefix) || unsigned.iter().any(|(n, _)| *n == p.name) {
+                continue;
+            }
+            let base = unversioned(&p.name);
+            let current = !newest_unsigned.contains_key(base)
+                && resolve(&store, &channel, base, false).is_some_and(|r| r.name == p.name);
+            if !all && !current {
+                continue;
+            }
+            signed += 1;
+            out.push(PackageInfo {
+                name: p.name.clone(),
+                base: base.to_string(),
+                size: p.size,
+                current,
+                unsigned: false,
+            });
+        }
+        out.sort_by_cached_key(|p| collated_version(&p.name));
+        out.truncate(limit);
+        out
+    }
+
+    /// Order the providers of `path` (see [`Db::provided`]).
+    fn choose(
+        &self,
+        store: &Store,
+        path: &str,
+        entries: &[crate::provides::Entry<'_>],
+    ) -> Vec<crate::Provided> {
+        let channel = self.channel();
+        // name without version → (providing record, its package)
+        let mut groups: BTreeMap<
+            &str,
+            Vec<(&crate::provides::Entry<'_>, &crate::store::StoredPackage)>,
+        > = BTreeMap::new();
+        for e in entries {
+            if let Some(p) = store.package_at(e.rec) {
+                groups.entry(unversioned(&p.name)).or_default().push((e, p));
+            }
+        }
+        let mut out: Vec<(bool, &str, crate::Provided)> = groups
+            .into_iter()
+            .filter_map(|(base, cands)| {
+                let current = resolve(store, &channel, base, false)
+                    .and_then(|r| cands.iter().find(|(_, p)| p.name == r.name));
+                let (pick, is_current) = match current {
+                    Some(c) => (c, true),
+                    None => (
+                        cands.iter().max_by(|a, b| {
+                            collated_version(&a.1.name).cmp(&collated_version(&b.1.name))
+                        })?,
+                        false,
+                    ),
+                };
+                let (e, p) = pick;
+                Some((
+                    is_current,
+                    base,
+                    crate::Provided {
+                        path: path.to_string(),
+                        package: p.name.clone(),
+                        mode: e.mode,
+                        size: e.size,
+                        symlink: (!e.target.is_empty()).then(|| e.target.to_string()),
+                        current: is_current,
+                    },
+                ))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| crate::collate::natural_cmp(a.1, b.1))
+        });
+        out.into_iter().map(|(_, _, p)| p).collect()
     }
 
     /// Find a package by (partial) name and return it. Partial names resolve
@@ -1181,6 +1381,39 @@ fn read_unsigned(path: &Path) -> Result<(u32, Vec<ldcache::Entry>)> {
     Ok((inodes, ldso))
 }
 
+/// The package `name` (partial, not an exact full name) resolves to: the
+/// latest matching version, or with a pin on `channel`, the latest of the
+/// pinned version (the latest overall if none matches, `warn`ing then).
+fn resolve<'a>(
+    store: &'a Store,
+    channel: &str,
+    name: &str,
+    warn: bool,
+) -> Option<&'a crate::store::StoredPackage> {
+    if channel != LATEST_CHANNEL
+        && let Some(pin) = store.pin(channel, name)
+    {
+        if let Some(p) = store.latest_with_prefix(&format!("{name}.{pin}")) {
+            return Some(p);
+        }
+        if warn {
+            crate::log!(
+                "apkgdb: warning: pinned version {pin:?} for {name:?} not found, falling back to latest"
+            );
+        }
+    }
+    store.latest_with_prefix(name)
+}
+
+/// A full package name without version, os and arch: its first three
+/// parts (`category.name.subcat`).
+fn unversioned(full: &str) -> &str {
+    match full.match_indices('.').nth(2) {
+        Some((i, _)) => &full[..i],
+        None => full,
+    }
+}
+
 /// One entry per (soname, flags), so 32-bit and 64-bit libraries of the same
 /// name both stay. Among the candidates for one, the newest package wins:
 /// targets are compared in version order (`…lz4.libs.1.11.1…` over
@@ -1216,6 +1449,286 @@ fn newest_libs<'a>(
 mod tests {
     use super::*;
     use crate::osarch::{Arch, Os};
+
+    /// A database whose index holds these packages, each providing
+    /// (path, Go mode, size) entries, with pins; opened offline.
+    /// A package's full name and what it provides: (path, Go mode, size).
+    type ProvPkg<'a> = (&'a str, &'a [(&'a str, u64, u64)]);
+
+    fn provides_db(name: &str, pkgs: &[ProvPkg<'_>], pins: &[(&str, &str)]) -> Db {
+        use crate::apdb::{PackageRecord, Pin};
+        let dir = std::env::temp_dir().join(format!("apkg-prov-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::new("main", &dir);
+        cfg.offline = true;
+        cfg.archos = ArchOs::new(Os::Linux, Arch::Amd64);
+        cfg.channel = "stable".into();
+        let recs = pkgs
+            .iter()
+            .enumerate()
+            .map(|(i, (full, prov))| {
+                let p: Vec<String> = prov
+                    .iter()
+                    .map(|(path, mode, size)| {
+                        format!("\"{path}\":{{\"mode\":{mode},\"size\":{size}}}")
+                    })
+                    .collect();
+                PackageRecord {
+                    hash: [i as u8 + 1; 32],
+                    size: 100,
+                    inodes: 3,
+                    name: full.to_string(),
+                    path: format!("x/{full}.apkg"),
+                    header: vec![1],
+                    sig: vec![2],
+                    meta: format!(
+                        "{{\"full_name\":\"{full}\",\"provides\":{{{}}}}}",
+                        p.join(",")
+                    )
+                    .into_bytes(),
+                }
+            })
+            .collect();
+        let pins = pins
+            .iter()
+            .map(|(prefix, v)| Pin {
+                channel: "stable".into(),
+                prefix: prefix.to_string(),
+                version: v.to_string(),
+            })
+            .collect();
+        let mut st = Store::load(dir.join("main.linux.amd64.apkgdb"));
+        st.merge_and_save("20260101000000", recs, PinUpdate::Replace(pins))
+            .unwrap();
+        Db::open(cfg).unwrap()
+    }
+
+    fn sample_db(name: &str) -> Db {
+        const X: u64 = 0o755;
+        const L: u64 = (1 << 27) | 0o777;
+        provides_db(
+            name,
+            &[
+                (
+                    "dev-lang.python.core.3.12.8.linux.amd64",
+                    &[("bin/python3", X, 100), ("bin/python3.12", X, 100)],
+                ),
+                (
+                    "dev-lang.python.core.3.13.1.linux.amd64",
+                    &[("bin/python3", X, 200), ("bin/python3.13", X, 200)],
+                ),
+                (
+                    "sys-apps.coreutils.core.9.2.linux.amd64",
+                    &[("bin/ls", X, 92)],
+                ),
+                (
+                    "sys-apps.coreutils.core.9.3.linux.amd64",
+                    &[("bin/ls", X, 93)],
+                ),
+                (
+                    "sys-apps.busybox.core.1.36.1.linux.amd64",
+                    &[("bin/ls", L, 7)],
+                ),
+                (
+                    "sys-apps.coreutils.doc.9.3.linux.amd64",
+                    &[
+                        ("man/man1/ls.1", 0o644, 1),
+                        ("man/man1/cat.1", 0o644, 1),
+                        ("man/man3/x.3", 0o644, 1),
+                    ],
+                ),
+            ],
+            &[("dev-lang.python.core", "3.12")],
+        )
+    }
+
+    fn names(l: &[crate::Provided]) -> Vec<(&str, &str)> {
+        l.iter()
+            .map(|p| (p.path.as_str(), p.package.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn provided_follows_pins_and_falls_back() {
+        let db = sample_db("pins");
+        let py = db.provided("bin/python3").unwrap();
+        assert_eq!(
+            names(&py),
+            [("bin/python3", "dev-lang.python.core.3.12.8.linux.amd64")]
+        );
+        assert_eq!(
+            (py[0].mode, py[0].size, py[0].current),
+            (0o100755, 100, true)
+        );
+        // only in 3.13: the newest version that has it
+        let p313 = db.provided("bin/python3.13").unwrap();
+        assert_eq!(
+            names(&p313),
+            [("bin/python3.13", "dev-lang.python.core.3.13.1.linux.amd64")]
+        );
+        assert!(!p313[0].current);
+        db.set_channel(LATEST_CHANNEL);
+        assert_eq!(
+            db.provided("bin/python3").unwrap()[0].package,
+            "dev-lang.python.core.3.13.1.linux.amd64"
+        );
+        assert!(db.provided("bin/nope").unwrap().is_empty());
+        assert!(db.provided("bin").unwrap().is_empty());
+    }
+
+    #[test]
+    fn provided_lists_every_package_once() {
+        let db = sample_db("conflict");
+        let ls = db.provided("bin/ls").unwrap();
+        assert_eq!(
+            names(&ls),
+            [
+                ("bin/ls", "sys-apps.busybox.core.1.36.1.linux.amd64"),
+                ("bin/ls", "sys-apps.coreutils.core.9.3.linux.amd64"),
+            ]
+        );
+        assert_eq!(ls[0].mode, 0o120777);
+    }
+
+    #[test]
+    fn list_provided_prefixes_pages_and_collapses() {
+        let db = sample_db("list");
+        let paths = |l: Vec<crate::Provided>| l.into_iter().map(|p| p.path).collect::<Vec<_>>();
+        assert_eq!(
+            paths(db.list_provided("man/man1/", "", false, 100)),
+            ["man/man1/cat.1", "man/man1/ls.1"]
+        );
+        assert_eq!(
+            paths(db.list_provided("man/man1/c", "", false, 100)),
+            ["man/man1/cat.1"]
+        );
+        assert_eq!(
+            paths(db.list_provided("man/", "", true, 100)),
+            ["man/man1/", "man/man3/"]
+        );
+        assert_eq!(
+            paths(db.list_provided("man/", "man/man1/", true, 100)),
+            ["man/man3/"]
+        );
+        assert_eq!(paths(db.list_provided("", "", true, 100)), ["bin/", "man/"]);
+        assert_eq!(
+            paths(db.list_provided("bin/", "", false, 2)),
+            ["bin/ls", "bin/python3"]
+        );
+        assert_eq!(
+            paths(db.list_provided("bin/", "bin/python3", false, 100)),
+            ["bin/python3.12", "bin/python3.13"]
+        );
+        let l = db.list_provided("bin/python3", "", false, 100);
+        assert_eq!(l[0].package, "dev-lang.python.core.3.12.8.linux.amd64");
+        let d = &db.list_provided("man", "", true, 100)[0];
+        assert_eq!(
+            (d.path.as_str(), d.package.as_str(), d.mode),
+            ("man/", "", 0o040755)
+        );
+    }
+
+    #[test]
+    fn list_packages_current_or_all() {
+        use crate::provides::{IOC_PACKAGES, PACKAGES_ALL, parse_packages, request, serve};
+        let db = sample_db("packages");
+        let names = |l: Vec<crate::provides::PackageInfo>| {
+            l.into_iter().map(|p| p.name).collect::<Vec<_>>()
+        };
+        // pinned to 3.12: that one is current
+        assert_eq!(
+            names(db.list_packages("", "", false, 100)),
+            [
+                "dev-lang.python.core.3.12.8.linux.amd64",
+                "sys-apps.busybox.core.1.36.1.linux.amd64",
+                "sys-apps.coreutils.core.9.3.linux.amd64",
+                "sys-apps.coreutils.doc.9.3.linux.amd64",
+            ]
+        );
+        let all = db.list_packages("", "", true, 100);
+        assert_eq!(all.len(), 6);
+        let py: Vec<_> = all
+            .iter()
+            .filter(|p| p.base == "dev-lang.python.core")
+            .collect();
+        assert_eq!(
+            py.iter()
+                .map(|p| (p.name.as_str(), p.current))
+                .collect::<Vec<_>>(),
+            [
+                ("dev-lang.python.core.3.12.8.linux.amd64", true),
+                ("dev-lang.python.core.3.13.1.linux.amd64", false)
+            ]
+        );
+        assert_eq!(
+            names(db.list_packages("sys-apps.coreutils.", "", true, 100)),
+            [
+                "sys-apps.coreutils.core.9.2.linux.amd64",
+                "sys-apps.coreutils.core.9.3.linux.amd64",
+                "sys-apps.coreutils.doc.9.3.linux.amd64",
+            ]
+        );
+        // paged, in version order
+        assert_eq!(
+            names(db.list_packages(
+                "sys-apps.",
+                "sys-apps.coreutils.core.9.2.linux.amd64",
+                true,
+                1
+            )),
+            ["sys-apps.coreutils.core.9.3.linux.amd64"]
+        );
+        // through the ioctl, with a buffer for one entry at a time
+        let mut got = Vec::new();
+        let mut after = String::new();
+        loop {
+            let req = request(PACKAGES_ALL, "", &after, 112).unwrap();
+            let (page, more) =
+                parse_packages(&serve(&db, IOC_PACKAGES, &req, 112).unwrap()).unwrap();
+            after = page.last().unwrap().name.clone();
+            got.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(got, all);
+    }
+
+    #[test]
+    fn provides_ioctl_pages_through_a_small_buffer() {
+        use crate::provides::{IOC_LIST, IOC_PROVIDES, parse_reply, request, serve};
+        let db = sample_db("ioctl");
+        let cap = 160; // two short entries at most
+        let mut all = Vec::new();
+        let mut after = String::new();
+        loop {
+            let req = request(0, "", &after, cap).unwrap();
+            let reply = serve(&db, IOC_LIST, &req, cap).unwrap();
+            assert!(reply.len() <= cap);
+            let (page, more) = parse_reply(&reply).unwrap();
+            assert!(!page.is_empty());
+            after = page.last().unwrap().path.clone();
+            all.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(all.len(), 7);
+        let req = request(0, "bin/ls", "", 4096).unwrap();
+        let (ls, more) = parse_reply(&serve(&db, IOC_PROVIDES, &req, 4096).unwrap()).unwrap();
+        assert_eq!((ls.len(), more), (2, false));
+        assert_eq!(
+            serve(
+                &db,
+                IOC_PROVIDES,
+                &request(0, "bin/nope", "", 64).unwrap(),
+                64
+            ),
+            Err(2)
+        );
+        assert_eq!(serve(&db, 9, &req, 4096), Err(25));
+        assert_eq!(serve(&db, IOC_PROVIDES, &[0; 4], 64), Err(22));
+    }
 
     fn lib(key: &str, flags: i32, pkg: &str) -> ldcache::Entry {
         ldcache::Entry {

@@ -68,7 +68,7 @@ jobs:
 
       - name: Check the binaries are static
         run: |
-          for b in apkg apkg-index apkg-convert; do
+          for b in apkg apkg-ctl apkg-index apkg-convert; do
             f=target/${{ matrix.target }}/release/$b
             file "$f"
             file "$f" | grep -q 'statically linked' || { echo "::error::$b is not static"; exit 1; }
@@ -79,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir staging
-          for b in apkg apkg-index apkg-convert; do
+          for b in apkg apkg-ctl apkg-index apkg-convert; do
             cp target/${{ matrix.target }}/release/$b staging/
           done
           cp README.md LICENSE staging/
@@ -88,4 +88,6 @@ jobs:
           # the daemon alone, named like the Go release files
           bz2="apkg_linux_${{ matrix.goarch }}.bz2"
           bzip2 -9 -c staging/apkg > "${bz2}"
-          gh release upload "${TAG}" "${asset}" "${bz2}" --clobber
+          ctl="apkg-ctl_linux_${{ matrix.goarch }}.bz2"
+          bzip2 -9 -c staging/apkg-ctl > "${ctl}"
+          gh release upload "${TAG}" "${asset}" "${bz2}" "${ctl}" --clobber

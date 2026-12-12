@@ -22,6 +22,12 @@ path = "src/bin/apkg.rs"
 required-features = ["bin"]
 
 [[bin]]
+name = "apkg-ctl"
+path = "src/bin/apkg-ctl.rs"
+# Queries the running daemon (ioctls on its mount): built with it.
+required-features = ["bin"]
+
+[[bin]]
 name = "apkg-convert"
 path = "src/bin/apkg-convert.rs"
 required-features = ["tools"]

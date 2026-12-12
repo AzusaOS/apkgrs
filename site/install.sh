@@ -9,6 +9,8 @@
 #   APKG_VERSION   release tag to install (default: latest)
 #   APKG_BIN       install path (default: /usr/local/sbin/apkg); its
 #                  directory must stay root-writable for the self-updater
+#   APKG_CTL       install path of apkg-ctl, the query tool (default:
+#                  /usr/local/bin/apkg-ctl)
 #   APKG_NO_SERVICE=1  install the binary only, don't set up a service
 #
 # The whole script is wrapped in a function so a truncated download runs
@@ -19,6 +21,7 @@ set -eu
 main() {
 	REPO="AzusaOS/apkgrs"
 	BIN="${APKG_BIN:-/usr/local/sbin/apkg}"
+	CTL="${APKG_CTL:-/usr/local/bin/apkg-ctl}"
 	VERSION="${APKG_VERSION:-latest}"
 
 	say() { printf 'apkg-install: %s\n' "$*" >&2; }
@@ -69,6 +72,10 @@ main() {
 		say "downloading apkg ($VERSION, linux-$goarch)"
 		fetch "$dl/apkg_linux_$goarch.bz2" "$tmp/apkg.bz2"
 		bzip2 -dc "$tmp/apkg.bz2" >"$tmp/apkg"
+		# releases before apkg-ctl don't have it
+		if fetch "$dl/apkg-ctl_linux_$goarch.bz2" "$tmp/apkg-ctl.bz2" 2>/dev/null; then
+			bzip2 -dc "$tmp/apkg-ctl.bz2" >"$tmp/apkg-ctl"
+		fi
 	else
 		tag="$VERSION"
 		if [ "$tag" = latest ]; then
@@ -79,6 +86,7 @@ main() {
 		say "downloading apkg ($tag, linux-$arch)"
 		fetch "https://github.com/$REPO/releases/download/$tag/apkg-$tag-linux-$arch.tar.gz" "$tmp/apkg.tar.gz"
 		tar -xzf "$tmp/apkg.tar.gz" -C "$tmp" ./apkg
+		tar -xzf "$tmp/apkg.tar.gz" -C "$tmp" ./apkg-ctl 2>/dev/null || true
 	fi
 	chmod 755 "$tmp/apkg"
 
@@ -93,6 +101,13 @@ main() {
 	$SUDO cp "$tmp/apkg" "$BIN.new"
 	$SUDO chmod 755 "$BIN.new"
 	$SUDO mv -f "$BIN.new" "$BIN"
+	if [ -s "$tmp/apkg-ctl" ]; then
+		say "installing apkg-ctl to $CTL"
+		$SUDO mkdir -p "$(dirname "$CTL")"
+		$SUDO cp "$tmp/apkg-ctl" "$CTL.new"
+		$SUDO chmod 755 "$CTL.new"
+		$SUDO mv -f "$CTL.new" "$CTL"
+	fi
 
 	# FUSE must be available
 	if [ ! -e /dev/fuse ]; then

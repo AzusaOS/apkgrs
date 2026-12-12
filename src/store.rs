@@ -1,30 +1,33 @@
 //! Local persistent index of a package database (replaces the Go
 //! implementation's bolt database).
 //!
-//! File layout (format 3):
+//! File layout (format 4):
 //!
 //! ```text
 //! head:
-//!   "APKGRSDB" | u32 format (3) | u64 head length | varblob version
+//!   "APKGRSDB" | u32 format (4) | u64 head length | varblob version
 //!   u32 record count | records: u8 0, hash, u64 size, u32 inodes,
 //!       varblob name, path, header, signature,
 //!       u64 metadata offset (from the end of the head's checksum),
 //!       u32 metadata length, metadata sha256
 //!   u32 ldso count, u64 ldso offset (as metadata offsets), u64 ldso
 //!       length, ldso sha256
+//!   u32 provides count, u64 offset, u64 length, sha256 (format 4)
 //!   u32 pin count    | pins (APDB pin encoding)
 //! sha256 of the head
 //! ldso entries (i32 flags, u32 os_version, u64 hwcap, varblob key, varblob value)
+//! provided paths (see `provides::encode`)
 //! metadata of every package
 //! ```
 //!
-//! Opening reads and checks the head only: the ld.so.cache entries and the
-//! metadata, most of the file, are read on demand and checked against
-//! their own sha256.
+//! Opening reads and checks the head only: the ld.so.cache entries, the
+//! provided paths and the metadata, most of the file, are read on demand
+//! and checked against their own sha256.
 //!
 //! Formats 1 and 2 (still read, never written) have the records in APDB
 //! record encoding (metadata inline), the pins only from format 2, and one
-//! sha256 of the whole file at its end.
+//! sha256 of the whole file at its end. Format 3 has no provided paths.
+//! Older formats are converted once when the cache is writable.
 //!
 //! The file is rewritten atomically (temp file + rename) on every update.
 //! Metadata JSON is not kept in memory: records remember where it lives in
@@ -42,12 +45,13 @@ use crate::collate::collated_version;
 use crate::error::{Error, Result};
 use crate::json::Value;
 use crate::ldcache;
+use crate::provides;
 use crate::remote::pio::PFile;
 use crate::sig::{self, Cursor, SIGNATURE_SIZE};
 
 const MAGIC: &[u8; 8] = b"APKGRSDB";
-const FORMAT: u32 = 3;
-/// Magic, format and head length of a format 3+ index.
+const FORMAT: u32 = 4;
+/// Magic, format and head length of a format 3+ index (read the same way).
 const PREAMBLE: usize = 8 + 4 + 8;
 
 /// In-memory view of a stored package (metadata stays on disk).
@@ -109,6 +113,19 @@ pub struct Store {
     ldso: OnceLock<std::result::Result<BTreeMap<String, ldcache::Entry>, String>>,
     /// (channel, prefix) → version
     pins: BTreeMap<(String, String), String>,
+    /// Where the provided paths are (format 4+), decoded on first use.
+    prov_src: Option<Section>,
+    prov: OnceLock<std::result::Result<provides::Table, String>>,
+}
+
+/// A checksummed section after the head: `count` items, `len` bytes at
+/// `off`.
+#[derive(Debug, Clone, Copy)]
+struct Section {
+    count: u32,
+    off: u64,
+    len: u64,
+    sum: [u8; 32],
 }
 
 /// The encoded ld.so.cache entries of an index.
@@ -217,7 +234,7 @@ impl Store {
                 handle.read_to_end(&mut data)?;
                 (data, None)
             }
-            FORMAT if n == PREAMBLE => {
+            3 | FORMAT if n == PREAMBLE => {
                 // the head only: the metadata after it is read on demand
                 let head = u64::from_be_bytes(pre[12..].try_into().unwrap());
                 let len = handle.metadata()?.len();
@@ -357,6 +374,18 @@ impl Store {
                 LdsoSrc::Inline(count, body[12 + from..12 + c.position()].to_vec())
             }
         };
+        if format >= 4 {
+            let count = c.u32_be()?;
+            let off = meta_base
+                .and_then(|b| b.checked_add(c.u64_be().ok()?))
+                .ok_or_else(|| Error::Format("bad provides offset".into()))?;
+            st.prov_src = Some(Section {
+                count,
+                off,
+                len: c.u64_be()?,
+                sum: c.take(32)?.try_into().unwrap(),
+            });
+        }
         if format >= 2 {
             let n = c.u32_be()?;
             for _ in 0..n {
@@ -404,6 +433,20 @@ impl Store {
         let p = &self.packages[i];
         let rest = p.name.strip_prefix(prefix)?;
         rest.starts_with('.').then_some(p)
+    }
+
+    /// Packages whose name collates after `after` (all when empty), in
+    /// collation order.
+    pub(crate) fn packages_after(&self, after: &str) -> impl Iterator<Item = &StoredPackage> {
+        use std::ops::Bound;
+        let lo = if after.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(collated_version(after))
+        };
+        self.by_name
+            .range((lo, Bound::Unbounded))
+            .map(|(_, &i)| &self.packages[i])
     }
 
     /// All package names in collation order.
@@ -479,6 +522,40 @@ impl Store {
             }
             Ok(map)
         })
+    }
+
+    /// The provided paths, read and checked on first use; `None` when the
+    /// index has none (or they are damaged, which is logged once).
+    pub(crate) fn provides(&self) -> Option<&provides::Table> {
+        let t = self.prov.get_or_init(|| {
+            let Some(sec) = self.prov_src else {
+                return Ok(provides::Table::default());
+            };
+            let f = self.handle.as_ref().ok_or("index not open")?;
+            let mut buf = vec![0u8; usize::try_from(sec.len).map_err(|e| e.to_string())?];
+            f.read_exact_at(&mut buf, sec.off)
+                .map_err(|e| e.to_string())?;
+            if sig::sha256(&buf) != sec.sum {
+                return Err(format!(
+                    "provides checksum mismatch in {}",
+                    self.file.display()
+                ));
+            }
+            provides::Table::decode(sec.count, buf, self.packages.len()).map_err(|e| e.to_string())
+        });
+        match t {
+            Ok(t) => Some(t),
+            Err(e) => {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| crate::log!("apkgdb: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Package number `i`, as the provided paths refer to them.
+    pub(crate) fn package_at(&self, i: u32) -> Option<&StoredPackage> {
+        self.packages.get(i as usize)
     }
 
     /// ld.so.cache entries collected from every library package.
@@ -616,6 +693,17 @@ impl Store {
             }
         }
 
+        // Every provided path, rebuilt from all the metadata: records are
+        // numbered in the order they are written.
+        let mut prov_map = BTreeMap::new();
+        for (i, r) in all.iter().enumerate() {
+            if let Ok(meta) = Value::parse(&r.meta) {
+                provides::collect(&meta, i as u32, &mut prov_map);
+            }
+        }
+        let (prov_count, prov) = provides::encode(&prov_map);
+        drop(prov_map);
+
         let mut ld = Vec::new();
         for e in ldso.values() {
             ld.extend_from_slice(&(e.flags as u32).to_be_bytes());
@@ -631,7 +719,7 @@ impl Store {
         out.extend_from_slice(&0u64.to_be_bytes()); // head length, below
         sig::put_varblob(&mut out, version.as_bytes());
         out.extend_from_slice(&(all.len() as u32).to_be_bytes());
-        let mut meta_off = ld.len() as u64;
+        let mut meta_off = (ld.len() + prov.len()) as u64;
         for r in &all {
             out.push(0);
             out.extend_from_slice(&r.hash);
@@ -652,6 +740,10 @@ impl Store {
         out.extend_from_slice(&0u64.to_be_bytes());
         out.extend_from_slice(&(ld.len() as u64).to_be_bytes());
         out.extend_from_slice(&sig::sha256(&ld));
+        out.extend_from_slice(&prov_count.to_be_bytes());
+        out.extend_from_slice(&(ld.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(prov.len() as u64).to_be_bytes());
+        out.extend_from_slice(&sig::sha256(&prov));
         out.extend_from_slice(&(pin_map.len() as u32).to_be_bytes());
         for ((channel, prefix), version) in pin_map {
             Pin {
@@ -667,6 +759,7 @@ impl Store {
         out.extend_from_slice(&sum);
         out.reserve(meta_off as usize);
         out.extend_from_slice(&ld);
+        out.extend_from_slice(&prov);
         for r in &all {
             out.extend_from_slice(&r.meta);
         }

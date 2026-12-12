@@ -5,7 +5,7 @@
 [![docs.rs](https://img.shields.io/docsrs/apkg)](https://docs.rs/apkg)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-AzusaOS package manager, in Rust. A port of [apkg](https://github.com/AzusaOS/apkg) (Go).
+AzusaOS package manager, in Rust.
 
 It ships as three things:
 
@@ -15,6 +15,8 @@ It ships as three things:
   are downloaded on demand, block by block.
 * **The `apkg` daemon** (features `fuse` + `bin`). It mounts the database as
   `/pkg/main` through FUSE. This is the binary AzusaOS and its tooling use.
+  `apkg-ctl` asks it which package provides a file, what is provided under a
+  path, and which packages exist.
 * **Repository tools** (feature `tools`): `apkg-convert` builds signed
   packages from squashfs images, and `apkg-index` publishes databases.
 
@@ -94,7 +96,8 @@ deleted that couldn't be downloaded again.
 
 ### Filesystem layout
 
-* `/pkg/main` itself cannot be listed. Looking up a name resolves a package:
+* `/pkg/main` itself cannot be listed (it can be opened, for the
+  [queries](#queries)). Looking up a name resolves a package:
   * an exact full name (`sys-libs.zlib.libs.1.3.1.linux.amd64`) is the package
     directory;
   * any prefix ending at a `.` boundary (`sys-libs.zlib.libs`, `…libs.1.3`) is a
@@ -102,6 +105,28 @@ deleted that couldn't be downloaded again.
 * A `.os.arch` suffix (`….linux.arm64`) reaches another platform's database.
   That database is downloaded on first use.
 * `/pkg/main/ld.so.cache` is the merged loader cache of every library package.
+
+### Queries
+
+Each package lists the files it provides (`provides` in its metadata):
+commands in `bin/` and `sbin/`, libraries, `pkgconfig/` and `cmake/` files,
+Python modules, man and info pages. The local index keeps all of them, and
+the daemon answers queries on them with ioctls on its mount, without network
+or downloads. `apkg-ctl` makes them from scripts:
+
+```console
+$ apkg-ctl provides bin/bash          # which package has bin/bash
+bin/bash	app-shells.bash.core.5.3.p9.linux.amd64	100755	4709000	current
+$ apkg-ctl ls man/man1/zsh            # provided paths starting with man/man1/zsh
+$ apkg-ctl ls -d man/                 # the directories under man/: man/man1/, ...
+$ apkg-ctl packages dev-lang.python   # packages, current versions (-a: all)
+```
+
+When several versions of a package have the file, the one its name resolves
+to (`/pkg/main/dev-lang.python.core`, pins included) is used, or else the
+newest that has it, marked `older`. The protocol, for programs in any
+language, is described in [docs/ioctl.md](docs/ioctl.md); the library has
+`Db::provided`, `Db::list_provided` and `Db::list_packages`.
 
 ### Unsigned packages
 
@@ -153,8 +178,10 @@ under `-out`. The metadata includes:
 * `.virtual` links;
 * for `libs` packages, the embedded `.ld.so.cache`.
 
-Its output is byte-identical to the Go converter's: a reconverted published
-package gets the same header hash.
+Its output is byte-identical to the Go converter's, except that symlinks
+are listed in `provides` (`bin/python3 → python3.12`): the Go converter left
+them out. A reconverted published package without such symlinks gets the
+same header hash.
 
 `apkg-index` starts from the currently published database of each platform it
 touches. It adds every `.apkg` under `-dir`; an empty `.apkg` file removes

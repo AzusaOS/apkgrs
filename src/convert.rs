@@ -490,6 +490,60 @@ mod tests {
     }
 
     #[test]
+    fn provides_lists_files_and_symlinks() {
+        use fstool::fs::FileSource;
+        use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
+        let dir = std::env::temp_dir().join(format!("apkg-convert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("dev-lang.python.core.3.12.8.linux.amd64.squashfs");
+        {
+            let mut dev = fstool::block::FileBackend::create(&img, 1 << 20).unwrap();
+            let mut sq = Squashfs::format(&mut dev, &FormatOpts::default()).unwrap();
+            let m = EntryMeta {
+                mode: 0o755,
+                ..EntryMeta::default()
+            };
+            sq.create_dir(&mut dev, "/bin", m, Vec::new()).unwrap();
+            let body = b"\x7fELF python".to_vec();
+            let src = FileSource::Reader {
+                len: body.len() as u64,
+                reader: Box::new(std::io::Cursor::new(body)),
+            };
+            sq.create_file(&mut dev, "/bin/python3.12", src, m, Vec::new())
+                .unwrap();
+            let l = EntryMeta {
+                mode: 0o777,
+                ..EntryMeta::default()
+            };
+            sq.create_symlink(&mut dev, "/bin/python3", "python3.12", l, Vec::new())
+                .unwrap();
+            // a target with a `/` is left out
+            sq.create_symlink(&mut dev, "/bin/env", "/usr/bin/env", l, Vec::new())
+                .unwrap();
+            sq.flush(&mut dev).unwrap();
+        }
+        let signer = crate::sign::SeedKey::from_seed([7; 32], "test");
+        let out = convert(&signer, &img, &dir.join("out")).unwrap();
+        let raw = std::fs::read(&out.path).unwrap();
+        let h = crate::pkgfile::Header::parse(&raw[..124]).unwrap();
+        let meta = &raw[h.meta_offset as usize..(h.meta_offset + h.meta_len) as usize];
+        use crate::json::Value;
+        let meta = Value::parse(meta).unwrap();
+        let prov = meta.get("provides").unwrap();
+        assert_eq!(
+            prov.get("bin/python3.12").map(Value::to_json).as_deref(),
+            Some("{\"mode\":493,\"size\":11}")
+        );
+        assert_eq!(
+            prov.get("bin/python3").map(Value::to_json).as_deref(),
+            Some("{\"symlink\":\"python3.12\"}")
+        );
+        assert!(prov.get("bin/env").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn go_modes() {
         assert_eq!(go_file_mode(FileKind::File, 0o755), 0o755);
         assert_eq!(go_file_mode(FileKind::Dir, 0o755), (1 << 31) | 0o755);
