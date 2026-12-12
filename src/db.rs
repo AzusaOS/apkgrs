@@ -1712,6 +1712,18 @@ impl Db {
         })
     }
 
+    /// The package owning inode `ino` and the package-local inode number
+    /// (0 for the package's symlink), as the FUSE server resolves every
+    /// request. For benchmarks and tools.
+    #[doc(hidden)]
+    pub fn inode_owner(&self, ino: u64) -> Option<(Arc<Package>, u32)> {
+        match self.node(ino).ok()? {
+            Node::PackageLink(p) => Some((p, 0)),
+            Node::InPackage(p, local) => Some((p, local)),
+            Node::Root | Node::LdsoCache => None,
+        }
+    }
+
     /// Total number of inodes handed out so far (for statfs).
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn inodes_allocated(&self) -> u64 {

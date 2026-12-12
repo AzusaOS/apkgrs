@@ -2,12 +2,12 @@
 //! no package is opened or downloaded).
 //!
 //! ```text
-//! cargo run --release --example bench_lookup -- <data dir> [rounds | dump]
+//! cargo run --release --example bench_lookup -- <data dir> [rounds | dump | scale]
 //! ```
 //!
-//! With `dump` instead of a round count, the results of the lookups and
-//! queries are printed instead of timed: the output of two builds can be
-//! compared.
+//! With `dump` instead of a round count, the results of the lookups, inode
+//! resolutions and queries are printed instead of timed: the output of two builds can be
+//! compared. With `scale`, only the concurrent sections are run (once).
 //!
 //! `<data dir>` holds the local indexes (`main.linux.amd64.apkgdb`, ...).
 //! It is opened offline, read-only in practice (nothing is downloaded, so
@@ -109,6 +109,76 @@ fn unversioned(full: &str) -> &str {
     }
 }
 
+/// Thread counts of the concurrent sections.
+const THREADS: [usize; 5] = [1, 2, 4, 8, 16];
+
+/// Run `pass(k, threads)` (thread `k`'s share of one pass over `items`)
+/// 30 times on each of `threads` threads, for each thread count; report the
+/// wall time per item.
+fn scale<T>(what: &str, items: &[T], pass: impl Fn(usize, usize) + Sync) {
+    const PASSES: usize = 30;
+    for threads in THREADS {
+        let mut d = Duration::MAX;
+        for _ in 0..REPS {
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for k in 0..threads {
+                    let pass = &pass;
+                    s.spawn(move || {
+                        for _ in 0..PASSES {
+                            pass(k, threads);
+                        }
+                    });
+                }
+            });
+            d = d.min(t.elapsed());
+        }
+        let ops = items.len() * PASSES;
+        println!(
+            "{:<44} {:>8} ops {:>10.3} ms {:>10.1} ns/op (wall)",
+            format!("{what}, {threads} threads (warm)"),
+            ops,
+            d.as_secs_f64() * 1e3,
+            d.as_nanos() as f64 / ops as f64
+        );
+    }
+}
+
+/// Inode numbers of the packages `names` resolve to (looked up first):
+/// each package's symlink, root, a middle inode and its last one, then
+/// numbers past every package.
+fn inode_sample(db: &Db, names: &[String]) -> Vec<u64> {
+    let mut v = Vec::new();
+    for n in names {
+        if let Ok(p) = db.find(n) {
+            let (s, c) = (p.start_ino(), u64::from(p.inode_count()));
+            v.extend([s, s + 1, s + 1 + c / 2, s + c]);
+        }
+    }
+    let end = v.iter().max().copied().unwrap_or(0) + 1;
+    v.extend((0..100).map(|i| end + i * 1000));
+    v
+}
+
+/// The concurrent sections: warm lookups and inode resolutions, the same
+/// work split between threads.
+fn scale_all(db: &Db, full: &[String], bases: &[String], misses: &[String]) {
+    let inos = inode_sample(db, full);
+    let lookups = |items: &[String], k: usize, threads: usize| {
+        for n in items.iter().skip(k).step_by(threads) {
+            let _ = db.lookup(n);
+        }
+    };
+    scale("exact", full, |k, t| lookups(full, k, t));
+    scale("partial", bases, |k, t| lookups(bases, k, t));
+    scale("misses", misses, |k, t| lookups(misses, k, t));
+    scale("node()", &inos, |k, t| {
+        for &i in inos.iter().skip(k).step_by(t) {
+            let _ = db.inode_owner(i);
+        }
+    });
+}
+
 /// Print what lookups and queries answer.
 fn dump(db: &Db, ao: ArchOs) {
     let names = db.list();
@@ -131,8 +201,8 @@ fn dump(db: &Db, ao: ArchOs) {
         db.set_channel(channel);
         for q in &queries {
             let r = match db.lookup(q) {
-                Ok(apkg::Lookup::PackageRoot(p)) => format!("root {}", p.name()),
-                Ok(apkg::Lookup::PackageLink(p)) => format!("link {}", p.name()),
+                Ok(apkg::Lookup::PackageRoot(p)) => format!("root {} @{}", p.name(), p.start_ino()),
+                Ok(apkg::Lookup::PackageLink(p)) => format!("link {} @{}", p.name(), p.start_ino()),
                 Ok(l) => format!("{l:?}"),
                 Err(e) => format!("error {e}"),
             };
@@ -140,6 +210,12 @@ fn dump(db: &Db, ao: ArchOs) {
         }
     }
     db.set_channel(apkg::DEFAULT_CHANNEL);
+    for i in inode_sample(db, &names) {
+        match db.inode_owner(i) {
+            Some((p, local)) => println!("node {i}: {} {local}", p.name()),
+            None => println!("node {i}: none"),
+        }
+    }
     let mut prefixes: Vec<String> = vec![String::new(), "sys-".into(), "x11-".into(), "z".into()];
     for n in names.iter().step_by(97) {
         for (i, c) in n.char_indices() {
@@ -207,8 +283,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args
         .get(1)
-        .expect("usage: bench_lookup <data dir> [rounds]");
-    let rounds: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+        .expect("usage: bench_lookup <data dir> [rounds | dump | scale]");
+    let only_scale = args.get(2).is_some_and(|a| a == "scale");
+    let rounds: usize = match args.get(2) {
+        _ if only_scale => 1,
+        a => a.and_then(|s| s.parse().ok()).unwrap_or(3),
+    };
     apkg::set_quiet(true);
     let amd64 = ArchOs::parse("linux.amd64").unwrap();
     if args.get(2).is_some_and(|a| a == "dump") {
@@ -261,6 +341,11 @@ fn main() {
 
     for round in 0..rounds {
         println!("--- round {round} ---");
+        if only_scale {
+            let db = open(dir, None);
+            scale_all(&db, &full, &bases, &misses);
+            continue;
+        }
         let db = open(dir, None);
         time("exact full name (cold)", &full, lookup(&db));
         time("exact full name (warm)", &full, lookup(&db));
@@ -281,37 +366,7 @@ fn main() {
         time("partial: base, latest channel", &bases, lookup(&db));
         db.set_channel(apkg::DEFAULT_CHANNEL);
 
-        // concurrent warm lookups: the same work split between threads
-        const PASSES: usize = 10;
-        for (what, items) in [("exact", &full), ("partial", &bases)] {
-            for threads in [1, 4, 8] {
-                let mut d = Duration::MAX;
-                for _ in 0..REPS {
-                    let t = Instant::now();
-                    std::thread::scope(|s| {
-                        for k in 0..threads {
-                            let db = &db;
-                            s.spawn(move || {
-                                for _ in 0..PASSES {
-                                    for n in items.iter().skip(k).step_by(threads) {
-                                        let _ = db.lookup(n);
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    d = d.min(t.elapsed());
-                }
-                let ops = items.len() * PASSES;
-                println!(
-                    "{:<44} {:>8} ops {:>10.3} ms {:>10.0} ns/op (wall)",
-                    format!("{what}, {threads} threads (warm)"),
-                    ops,
-                    d.as_secs_f64() * 1e3,
-                    d.as_nanos() as f64 / ops as f64
-                );
-            }
-        }
+        scale_all(&db, &full, &bases, &misses);
 
         // provided paths
         let db = open(dir, None);
@@ -372,6 +427,9 @@ fn main() {
         }
     }
 
+    if only_scale {
+        return;
+    }
     // unsigned images configured: a directory of images that are not
     // squashfs (skipped, but scanned)
     let udir = std::env::temp_dir().join(format!("bench-lookup-unsigned-{}", std::process::id()));
