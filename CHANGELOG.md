@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`apkg-ctl provides bin/bash`, `apkg-ctl ls -d man/`,
   `apkg-ctl packages -a dev-lang.python`). The install script installs it.
 - The library has `Db::provided`, `Db::list_provided` and
-  `Db::list_packages`, and `apkg::provides` has the protocol and a client.
+  `Db::list_packages`, and `apkg::provides` has the protocol, a client, and
+  `handle_ioctl`, which answers a request from its bytes: a filesystem
+  serving packages its own way can answer the same ioctls.
 - The local index (format 4) keeps every provided path; older indexes are
   converted once.
 

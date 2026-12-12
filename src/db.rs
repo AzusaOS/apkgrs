@@ -1728,6 +1728,19 @@ mod tests {
         );
         assert_eq!(serve(&db, 9, &req, 4096), Err(25));
         assert_eq!(serve(&db, IOC_PROVIDES, &[0; 4], 64), Err(22));
+        // the public entry point, from the request number
+        use crate::provides::{handle_ioctl, ioc};
+        let r = handle_ioctl(&db, ioc(IOC_PROVIDES, 4096), &req, 4096).unwrap();
+        assert_eq!(parse_reply(&r).unwrap().0.len(), 2);
+        // another type, or not read-write: not ours
+        assert_eq!(
+            handle_ioctl(&db, ioc(IOC_PROVIDES, 4096) ^ (1 << 8), &req, 4096),
+            Err(25)
+        );
+        assert_eq!(
+            handle_ioctl(&db, ioc(IOC_PROVIDES, 4096) & !(1 << 30), &req, 4096),
+            Err(25)
+        );
     }
 
     fn lib(key: &str, flags: i32, pkg: &str) -> ldcache::Entry {

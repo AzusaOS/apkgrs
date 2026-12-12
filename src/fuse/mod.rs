@@ -713,22 +713,16 @@ impl Server {
     /// "restricted" ioctls reach a FUSE filesystem: the kernel copies in
     /// and out exactly the size encoded in the request number.
     fn ioctl(&self, h: &InHeader, body: &[u8]) -> Option<Vec<u8>> {
-        use crate::provides;
-        const ENOTTY: i32 = 25;
         // struct fuse_ioctl_in: fh, flags, cmd, arg, in_size, out_size
         let (Some(cmd), Some(in_size), Some(out_size)) =
             (u32_at(body, 12), u32_at(body, 24), u32_at(body, 28))
         else {
             return Self::err(h, EINVAL);
         };
-        let (dir, ty, nr) = (cmd >> 30, (cmd >> 8) & 0xff, (cmd & 0xff) as u8);
-        if ty != u32::from(provides::IOC_TYPE) || dir != 3 {
-            return Self::err(h, ENOTTY);
-        }
         let Some(input) = body.get(32..32 + in_size as usize) else {
             return Self::err(h, EINVAL);
         };
-        match provides::serve(&self.db, nr, input, out_size as usize) {
+        match crate::provides::handle_ioctl(&self.db, cmd, input, out_size as usize) {
             Ok(data) => {
                 // struct fuse_ioctl_out: result, flags, in_iovs, out_iovs
                 let mut out = Out::new();

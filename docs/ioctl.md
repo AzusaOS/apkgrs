@@ -167,6 +167,27 @@ The ioctl returns 0 on success, or -1 with `errno`:
 | `EINVAL` | malformed request: no NUL after the query, or a query or key over 4096 bytes |
 | `ENOTTY` | unknown request: another type, number or direction (or an overlay, see above) |
 
+## Serving the protocol
+
+A program that serves packages from the library other than through its
+FUSE server (another FUSE stack, a container runtime, a 9p server) can
+answer the same ioctls in its own namespace, so that `apkg-ctl` and other
+clients work there unchanged:
+
+```rust
+// cmd: the request number as received; input: the caller's buffer
+// (_IOC_SIZE(cmd) bytes); out_size: how much it reads back.
+match apkg::provides::handle_ioctl(&db, cmd, &input, out_size) {
+    Ok(reply) => { /* copy `reply` to the caller's buffer, return 0 */ }
+    Err(errno) if errno == libc::ENOTTY => { /* not an apkg request */ }
+    Err(errno) => { /* fail the ioctl with errno */ }
+}
+```
+
+`apkg::provides` also has the request encoder (`request`), the reply
+decoders (`parse_reply`, `parse_packages`) and the constants of this
+document.
+
 ## C
 
 ```c

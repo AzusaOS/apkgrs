@@ -8,8 +8,12 @@
 //! * [`Db::provided`](crate::Db::provided) and
 //!   [`Db::list_provided`](crate::Db::list_provided) query it.
 //! * The daemon answers the same queries with an ioctl on any file or
-//!   directory of its mount: see the README for the wire format, and
-//!   [`query`] / [`list`] for a client.
+//!   directory of its mount: the wire format is in `docs/ioctl.md`;
+//!   [`query`], [`list`] and [`packages`] are a client.
+//! * [`handle_ioctl`] answers a request from its bytes: a filesystem
+//!   serving packages other than through [`crate::fuse`] (another FUSE
+//!   stack, a container runtime, a 9p server) can answer the same ioctls
+//!   in its own namespace, and clients work unchanged.
 
 use std::collections::BTreeMap;
 
@@ -526,9 +530,30 @@ pub fn parse_packages(buf: &[u8]) -> Option<(Vec<PackageInfo>, bool)> {
     Some((list, more))
 }
 
-/// Answer ioctl request `nr` with input `input`, in at most `cap` bytes;
-/// `Err` is an errno.
-#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+/// Answer an apkg ioctl from `db`: `cmd` is the request number as the
+/// caller sent it, `input` the bytes it wrote (the buffer, `_IOC_SIZE(cmd)`
+/// bytes), `out_size` how many bytes it reads back (the same).
+///
+/// Returns the reply to copy back to the caller (at most `out_size`
+/// bytes), or an errno: `ENOTTY` for a request that isn't an apkg one
+/// (pass those on to whatever else handles ioctls), `ENOENT`, `ERANGE` or
+/// `EINVAL` as `docs/ioctl.md` describes.
+pub fn handle_ioctl(
+    db: &crate::Db,
+    cmd: u32,
+    input: &[u8],
+    out_size: usize,
+) -> std::result::Result<Vec<u8>, i32> {
+    const ENOTTY: i32 = 25;
+    let (dir, ty, nr) = (cmd >> 30, (cmd >> 8) & 0xff, (cmd & 0xff) as u8);
+    if ty != u32::from(IOC_TYPE) || dir != 3 {
+        return Err(ENOTTY);
+    }
+    serve(db, nr, input, out_size.min(MAX_BUF))
+}
+
+/// Answer request `nr` with input `input`, in at most `cap` bytes; `Err`
+/// is an errno.
 pub(crate) fn serve(
     db: &crate::Db,
     nr: u8,
