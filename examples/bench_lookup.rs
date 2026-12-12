@@ -2,8 +2,12 @@
 //! no package is opened or downloaded).
 //!
 //! ```text
-//! cargo run --release --example bench_lookup -- <data dir> [rounds]
+//! cargo run --release --example bench_lookup -- <data dir> [rounds | dump]
 //! ```
+//!
+//! With `dump` instead of a round count, the results of the lookups and
+//! queries are printed instead of timed: the output of two builds can be
+//! compared.
 //!
 //! `<data dir>` holds the local indexes (`main.linux.amd64.apkgdb`, ...).
 //! It is opened offline, read-only in practice (nothing is downloaded, so
@@ -23,13 +27,28 @@ fn open(dir: &str, unsigned: Option<&std::path::Path>) -> Db {
 }
 
 /// Run `f` once per item, report the time per item.
+/// Repetitions of a section that can be repeated (the best is reported:
+/// the machine may be busy).
+const REPS: usize = 5;
+
+/// Run `f` once per item, report the time per item. Sections that are not
+/// "cold" nor "first" are run [`REPS`] times.
 fn time<T>(label: &str, items: &[T], mut f: impl FnMut(&T) -> bool) -> Duration {
-    let t = Instant::now();
+    let reps = if label.contains("cold") || label.contains("first") {
+        1
+    } else {
+        REPS
+    };
+    let mut d = Duration::MAX;
     let mut ok = 0usize;
-    for i in items {
-        ok += usize::from(f(i));
+    for _ in 0..reps {
+        let t = Instant::now();
+        ok = 0;
+        for i in items {
+            ok += usize::from(f(i));
+        }
+        d = d.min(t.elapsed());
     }
-    let d = t.elapsed();
     let per = d.as_nanos() as f64 / items.len().max(1) as f64;
     println!(
         "{label:<44} {:>8} ops {:>10.3} ms {:>10.0} ns/op ({ok} ok)",
@@ -61,15 +80,19 @@ fn pages<T>(
 
 fn time_pages<T>(
     label: &str,
-    page: impl FnMut(&str) -> Vec<T>,
+    mut page: impl FnMut(&str) -> Vec<T>,
     key: impl Fn(&T) -> String,
     limit: usize,
 ) {
-    let t = Instant::now();
-    let (n, total) = pages(page, key, limit);
-    let d = t.elapsed();
+    let mut d = Duration::MAX;
+    let (mut n, mut total) = (0, 0);
+    for _ in 0..REPS {
+        let t = Instant::now();
+        (n, total) = pages(&mut page, &key, limit);
+        d = d.min(t.elapsed());
+    }
     println!(
-        "{label:<44} {n:>8} pgs {:>10.3} ms {:>10.0} us/pg ({total} entries)",
+        "{label:<44} {n:>8} pgs {:>10.3} ms {:>10.1} us/pg ({total} entries)",
         d.as_secs_f64() * 1e3,
         d.as_micros() as f64 / n as f64
     );
@@ -86,6 +109,100 @@ fn unversioned(full: &str) -> &str {
     }
 }
 
+/// Print what lookups and queries answer.
+fn dump(db: &Db, ao: ArchOs) {
+    let names = db.list();
+    let mut queries: Vec<String> = Vec::new();
+    for n in &names {
+        let b = unversioned(n);
+        queries.push(n.clone());
+        // every prefix ending at a `.` or inside a run of digits
+        for (i, c) in n.char_indices() {
+            if c == '.' || (i > b.len() && c.is_ascii_digit()) {
+                queries.push(n[..i].to_string());
+            }
+        }
+        queries.push(format!("{b}.linux.amd64"));
+        queries.push(format!("{b}.linux.arm64"));
+    }
+    queries.sort();
+    queries.dedup();
+    for channel in [apkg::DEFAULT_CHANNEL, apkg::LATEST_CHANNEL] {
+        db.set_channel(channel);
+        for q in &queries {
+            let r = match db.lookup(q) {
+                Ok(apkg::Lookup::PackageRoot(p)) => format!("root {}", p.name()),
+                Ok(apkg::Lookup::PackageLink(p)) => format!("link {}", p.name()),
+                Ok(l) => format!("{l:?}"),
+                Err(e) => format!("error {e}"),
+            };
+            println!("lookup {channel} {q}: {r}");
+        }
+    }
+    db.set_channel(apkg::DEFAULT_CHANNEL);
+    let mut prefixes: Vec<String> = vec![String::new(), "sys-".into(), "x11-".into(), "z".into()];
+    for n in names.iter().step_by(97) {
+        for (i, c) in n.char_indices() {
+            if c == '.' || c.is_ascii_digit() {
+                prefixes.push(n[..i + 1].to_string());
+                prefixes.push(n[..i].to_string());
+            }
+        }
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    for prefix in &prefixes {
+        for all in [true, false] {
+            for limit in [1, 7, 512] {
+                let mut after = String::new();
+                loop {
+                    let page = db.list_packages(ao, prefix, &after, all, limit).unwrap();
+                    for p in &page {
+                        println!(
+                            "packages {prefix:?} {all} {limit}: {} {} {} {} {}",
+                            p.name, p.base, p.size, p.current, p.unsigned
+                        );
+                    }
+                    if page.len() < limit {
+                        break;
+                    }
+                    after = page.last().unwrap().name.clone();
+                }
+                if limit == 1 && prefix.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut after = String::new();
+    loop {
+        let page = db.list_provided(ao, "", &after, false, 512).unwrap();
+        for p in &page {
+            println!("provided-list: {p:?}");
+            for q in db.provided(ao, &p.path).unwrap() {
+                println!("provided {}: {q:?}", p.path);
+            }
+        }
+        if page.len() < 512 {
+            break;
+        }
+        after = page.last().unwrap().path.clone();
+    }
+    for prefix in ["", "lib64/", "share/man/", "bin/py"] {
+        let mut after = String::new();
+        loop {
+            let page = db.list_provided(ao, prefix, &after, true, 50).unwrap();
+            for p in &page {
+                println!("provided-collapsed {prefix}: {p:?}");
+            }
+            if page.len() < 50 {
+                break;
+            }
+            after = page.last().unwrap().path.clone();
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args
@@ -94,6 +211,10 @@ fn main() {
     let rounds: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
     apkg::set_quiet(true);
     let amd64 = ArchOs::parse("linux.amd64").unwrap();
+    if args.get(2).is_some_and(|a| a == "dump") {
+        dump(&open(dir, None), amd64);
+        return;
+    }
 
     let t = Instant::now();
     let db = open(dir, None);
@@ -162,21 +283,24 @@ fn main() {
 
         // concurrent warm lookups
         let threads = 8;
-        let t = Instant::now();
-        std::thread::scope(|s| {
-            for k in 0..threads {
-                let (db, full, bases) = (&db, &full, &bases);
-                s.spawn(move || {
-                    for (i, n) in full.iter().enumerate() {
-                        if i % threads == k {
-                            let _ = db.lookup(n);
-                            let _ = db.lookup(&bases[i % bases.len()]);
+        let mut d = Duration::MAX;
+        for _ in 0..REPS {
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for k in 0..threads {
+                    let (db, full, bases) = (&db, &full, &bases);
+                    s.spawn(move || {
+                        for (i, n) in full.iter().enumerate() {
+                            if i % threads == k {
+                                let _ = db.lookup(n);
+                                let _ = db.lookup(&bases[i % bases.len()]);
+                            }
                         }
-                    }
-                });
-            }
-        });
-        let d = t.elapsed();
+                    });
+                }
+            });
+            d = d.min(t.elapsed());
+        }
         println!(
             "{:<44} {:>8} ops {:>10.3} ms {:>10.0} ns/op (wall)",
             format!("{threads} threads, exact + partial (warm)"),

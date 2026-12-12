@@ -41,7 +41,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apdb::{PackageRecord, Pin};
-use crate::collate::collated_version;
+use crate::collate::{Key, collated_version};
 use crate::error::{Error, Result};
 use crate::json::Value;
 use crate::ldcache;
@@ -111,8 +111,8 @@ pub struct Store {
     ldso_src: LdsoSrc,
     /// target path → ld.so.cache entry (or why they could not be read)
     ldso: OnceLock<std::result::Result<BTreeMap<String, ldcache::Entry>, String>>,
-    /// (channel, prefix) → version
-    pins: BTreeMap<(String, String), String>,
+    /// channel → prefix → version (nested, so a lookup borrows its keys)
+    pins: BTreeMap<String, BTreeMap<String, String>>,
     /// Where the provided paths are (format 4+), decoded on first use.
     prov_src: Option<Section>,
     prov: OnceLock<std::result::Result<provides::Table, String>>,
@@ -393,7 +393,10 @@ impl Store {
                     return Err(Error::Format("bad pin record".into()));
                 }
                 let p = Pin::read(&mut c)?;
-                st.pins.insert((p.channel, p.prefix), p.version);
+                st.pins
+                    .entry(p.channel)
+                    .or_default()
+                    .insert(p.prefix, p.version);
             }
         }
         Ok(st)
@@ -415,7 +418,7 @@ impl Store {
     /// Exact lookup by full name.
     pub fn get(&self, name: &str) -> Option<&StoredPackage> {
         self.by_name
-            .get(&collated_version(name))
+            .get(Key::of(&[name]).as_bytes())
             .map(|&i| &self.packages[i])
     }
 
@@ -427,26 +430,41 @@ impl Store {
     /// Latest package whose name starts with `prefix + "."`, using version
     /// collation (so `foo.1.10` beats `foo.1.9`).
     pub fn latest_with_prefix(&self, prefix: &str) -> Option<&StoredPackage> {
-        let mut bound = collated_version(prefix);
+        self.latest_with(prefix, None)
+    }
+
+    /// [`Store::latest_with_prefix`] of `name.version` (`version` given:
+    /// a pinned version), without building that string.
+    pub(crate) fn latest_with(&self, name: &str, version: Option<&str>) -> Option<&StoredPackage> {
+        let mut bound = match version {
+            Some(v) => Key::of(&[name, ".", v]),
+            None => Key::of(&[name]),
+        };
         bound.push(0xff);
-        let (_, &i) = self.by_name.range(..bound).next_back()?;
+        let (_, &i) = self
+            .by_name
+            .range::<[u8], _>((
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Excluded(bound.as_bytes()),
+            ))
+            .next_back()?;
         let p = &self.packages[i];
-        let rest = p.name.strip_prefix(prefix)?;
+        let mut rest = p.name.strip_prefix(name)?;
+        if let Some(v) = version {
+            rest = rest.strip_prefix('.')?.strip_prefix(v)?;
+        }
         rest.starts_with('.').then_some(p)
     }
 
-    /// Packages whose name collates after `after` (all when empty), in
-    /// collation order.
-    pub(crate) fn packages_after(&self, after: &str) -> impl Iterator<Item = &StoredPackage> {
-        use std::ops::Bound;
-        let lo = if after.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(collated_version(after))
-        };
+    /// Packages from collation key `from` on, in collation order, with
+    /// their keys.
+    pub(crate) fn packages_from(
+        &self,
+        from: std::ops::Bound<&[u8]>,
+    ) -> impl Iterator<Item = (&[u8], &StoredPackage)> {
         self.by_name
-            .range((lo, Bound::Unbounded))
-            .map(|(_, &i)| &self.packages[i])
+            .range::<[u8], _>((from, std::ops::Bound::Unbounded))
+            .map(|(k, &i)| (k.as_slice(), &self.packages[i]))
     }
 
     /// All package names in collation order.
@@ -592,16 +610,16 @@ impl Store {
 
     /// Pinned version of `prefix` on `channel`, if any.
     pub fn pin(&self, channel: &str, prefix: &str) -> Option<&str> {
-        self.pins
-            .get(&(channel.to_string(), prefix.to_string()))
-            .map(String::as_str)
+        self.pins.get(channel)?.get(prefix).map(String::as_str)
     }
 
-    /// All pins as (channel, prefix, version).
+    /// All pins as (channel, prefix, version), ordered by channel then
+    /// prefix.
     pub fn pins(&self) -> impl Iterator<Item = (&str, &str, &str)> {
-        self.pins
-            .iter()
-            .map(|((c, p), v)| (c.as_str(), p.as_str(), v.as_str()))
+        self.pins.iter().flat_map(|(c, m)| {
+            m.iter()
+                .map(move |(p, v)| (c.as_str(), p.as_str(), v.as_str()))
+        })
     }
 
     /// Merge `records` into this store under `version`, then rewrite the
@@ -678,7 +696,10 @@ impl Store {
             }
         }
 
-        let mut pin_map = self.pins.clone();
+        let mut pin_map: BTreeMap<(String, String), String> = self
+            .pins()
+            .map(|(c, p, v)| ((c.to_string(), p.to_string()), v.to_string()))
+            .collect();
         match pins {
             PinUpdate::Merge(list) => {
                 for p in list {
