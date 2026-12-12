@@ -979,7 +979,7 @@ pub(crate) mod fuzz {
             let n = self.below(max + 1);
             let mut s = String::new();
             while s.chars().count() < n {
-                s.push_str(self.pick(PARTS));
+                s.push_str(self.pick::<&str>(PARTS));
             }
             s
         }
