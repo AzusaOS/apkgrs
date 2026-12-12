@@ -321,6 +321,15 @@ pub fn can_run(archos: crate::ArchOs, scratch: &Path) -> bool {
         && crate::sys::probe_program(archos.arch).is_some_and(|p| crate::sys::runs(&p, scratch))
 }
 
+/// The program [`can_run`] runs to test for `arch`: a minimal static
+/// 32-bit ELF executable that exits with status 0 (`None` for
+/// architectures without one, i.e. other than [`crate::Arch::X86`] and
+/// [`crate::Arch::Arm`]). Exposed so it can be checked on other machines
+/// or under an emulator.
+pub fn probe_program(arch: crate::Arch) -> Option<Vec<u8>> {
+    crate::sys::probe_program(arch)
+}
+
 /// Serves a [`Db`] on a [`Mount`].
 pub struct Server {
     db: Db,
