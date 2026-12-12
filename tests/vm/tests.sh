@@ -235,10 +235,10 @@ rm -rf $MF /tmp/mfbase
 
 # ---- per-uid fairness of the FUSE workers -----------------------------------
 # The repository accepts connections and never answers: reads of uncached
-# packages block. An unprivileged user starts 80 of them, more than the 64
-# workers there may be; one uid may hold at most 3/4 of them (the rest of
-# its requests are queued), so root's reads of cached packages are still
-# answered at once.
+# packages block. An unprivileged user starts 80 of them. Requests that
+# wait for the network get at most half of the 64 workers there may be, and
+# one uid at most 3/4 of that share (24; the rest of its requests are
+# queued), so root's reads of cached packages are still answered at once.
 echo "step: fairness"
 FD=/tmp/fair FM=/tmp/fbase/main FLOG=/tmp/apkg-fair.log
 new_data $FD
@@ -259,7 +259,7 @@ rm -f /tmp/fair.done
 as_user "for p in \$(cat /tmp/fair.pkgs); do (ls $FM/\$p/ > /dev/null 2>&1; echo \$p >> /tmp/fair.done) & done; wait" &
 USERPID=$!
 # every worker the user may have is busy waiting for the repository
-check "fair: the user's reads hold the workers" wait_for 60 sh -c "[ \$(ls /proc/$FPID/task | wc -l) -ge 48 ]"
+check "fair: the user's reads hold their share of workers" wait_for 60 sh -c "[ \$(ls /proc/$FPID/task | wc -l) -ge $((T0 + 16)) ]"
 echo "       daemon threads: $T0 before, $(nthreads $FPID) with the user's reads waiting"
 drop_caches
 cat > /tmp/fair-root.sh << EOF
@@ -275,10 +275,10 @@ sha256sum -c -s /tmp/fair.sha256 && awk "BEGIN { exit !(\$max < 1) }"
 EOF
 check "fair: root's reads answered meanwhile, each under 1 s" timeout 60 sh /tmp/fair-root.sh
 sed 's/^/       /' /tmp/check.out
-check "fair: the user's reads were still waiting" sh -c "[ ! -s /tmp/fair.done ] && [ \$(ls /proc/$FPID/task | wc -l) -ge 48 ]"
-# about 50 workers (48 busy for the user, one reading); without the cap the
-# user would hold all 64. $T0 - 8: the daemon's threads that are not workers
-check "fair: the user's share is capped (3/4 of 64 workers)" sh -c "[ \$(ls /proc/$FPID/task | wc -l) -le $((T0 - 8 + 60)) ]"
+check "fair: the user's reads were still waiting" sh -c "[ ! -s /tmp/fair.done ] && [ \$(ls /proc/$FPID/task | wc -l) -ge $((T0 + 16)) ]"
+# about 24 workers busy for the user, one reading, the 8 base ones; without
+# the cap the user would hold all 64
+check "fair: the user's share is capped (3/4 of the 32 for the network)" sh -c "[ \$(ls /proc/$FPID/task | wc -l) -le $((T0 + 26)) ]"
 release
 check "fair: queued requests answered once the repository fails" wait_for 90 sh -c "[ \$(wc -l < /tmp/fair.done) -eq 80 ]"
 wait $USERPID 2> /dev/null
