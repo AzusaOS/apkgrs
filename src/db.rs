@@ -1151,6 +1151,7 @@ impl Db {
             })
             .filter(|p| all || p.current)
             .collect();
+        let has_unsigned = !out.is_empty();
 
         let store = sub.store.read_or_recover();
         let channel = self.shared.channel.read_or_recover();
@@ -1168,6 +1169,8 @@ impl Db {
         // the current version of the last name without version seen (the
         // versions of a name are next to each other)
         let mut memo: Option<(&str, Option<&str>)> = None;
+        // versions of the current name passed over one by one
+        let mut passed = 0;
         let mut signed = 0;
         'walk: loop {
             let bound = if inclusive {
@@ -1187,6 +1190,7 @@ impl Db {
                 let cur = match memo {
                     Some((b, cur)) if b == base => cur,
                     _ => {
+                        passed = 0;
                         let cur = if newest_unsigned.contains_key(base) {
                             None
                         } else {
@@ -1199,8 +1203,10 @@ impl Db {
                 let current = cur == Some(p.name.as_str());
                 if !all && !current {
                     // only the current version of this name is listed:
-                    // go to it, or past all its versions
-                    if base.len() < p.name.len() {
+                    // go to it, or past all its versions (walking is
+                    // cheaper than a new search for a few)
+                    passed += 1;
+                    if base.len() < p.name.len() && passed > 4 {
                         let to = match cur {
                             Some(c) if cmp_collated(c, &p.name).is_gt() => Key::of(&[c]),
                             _ => {
@@ -1229,7 +1235,10 @@ impl Db {
                 None => break,
             }
         }
-        out.sort_by(|a, b| cmp_collated(&a.name, &b.name));
+        if has_unsigned {
+            // signed packages come in order: merge the unsigned ones
+            out.sort_by(|a, b| cmp_collated(&a.name, &b.name));
+        }
         out.truncate(limit);
         Ok(out)
     }
