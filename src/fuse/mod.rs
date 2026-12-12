@@ -622,17 +622,24 @@ impl Server {
     }
 
     /// Wait until this worker may read requests: one worker at a time
-    /// does, so a request wakes one thread, not every idle one. Returns
-    /// false if an `extra` worker should leave instead (idle too long).
-    fn take_reader(&self, extra: bool) -> bool {
+    /// does, so a request wakes one thread, not every idle one. Meanwhile
+    /// a queued request that may run is taken instead. An `extra` worker
+    /// idle too long leaves.
+    fn take_reader(&self, extra: bool) -> Turn {
         let mut p = self.pool.lock_or_recover();
         let since = Instant::now();
-        while p.reading {
+        loop {
+            if let Some(job) = self.next_job(&mut p) {
+                return Turn::Job(job);
+            }
+            if !p.reading {
+                break;
+            }
             if extra && since.elapsed() >= IDLE_EXIT && p.can_shrink() {
                 p.exit();
                 drop(p);
                 self.pool_cv.notify_all();
-                return false;
+                return Turn::Leave;
             }
             p.waiting += 1;
             let (g, _) = self
@@ -643,7 +650,20 @@ impl Server {
             p.waiting -= 1;
         }
         p.reading = true;
-        true
+        Turn::Read
+    }
+
+    /// For an idle worker: the next queued request it may answer (see
+    /// [`pool::Pool::next_job`]). If another one may run too, a worker
+    /// waiting to read is woken to take it: usually the worker finishing
+    /// a request of the same class and uid takes the next, but a slot may
+    /// have freed for a uid other than the one taken.
+    fn next_job(&self, p: &mut MutexGuard<'_, pool::Pool>) -> Option<pool::Job> {
+        let job = p.next_job()?;
+        if p.waiting > 0 && p.has_runnable() {
+            self.pool_cv.notify_one();
+        }
+        Some(job)
     }
 
     /// Give the reader slot up (with the pool locked), waking a worker
@@ -725,13 +745,18 @@ impl Server {
                         self.inflight.fetch_sub(1, Ordering::SeqCst);
                         let mut p = self.pool.lock_or_recover();
                         p.finish(job.class, job.uid);
-                        p.next_job()
+                        self.next_job(&mut p)
                     }
                 };
                 continue;
             }
-            if !self.take_reader(extra) {
-                return;
+            match self.take_reader(extra) {
+                Turn::Read => {}
+                Turn::Job(job) => {
+                    next = Some(job);
+                    continue;
+                }
+                Turn::Leave => return,
             }
             // Read until a request needs this worker; requests answered
             // at once (forgets, interrupts) or queued keep it reading.
@@ -860,7 +885,7 @@ impl Server {
                 None => {
                     let mut p = self.pool.lock_or_recover();
                     match p.defer(h.uid, req) {
-                        pool::Admit::Queued => return p.next_job(),
+                        pool::Admit::Queued => return self.next_job(&mut p),
                         // the queue is full: answered by this worker now
                         pool::Admit::Run { .. } => {
                             drop(p);
@@ -875,7 +900,7 @@ impl Server {
         }
         let mut p = self.pool.lock_or_recover();
         p.finish(class, h.uid);
-        p.next_job()
+        self.next_job(&mut p)
     }
 
     /// INTERRUPT: a request still queued is answered `EINTR` at once and
@@ -1405,6 +1430,16 @@ impl Server {
     }
 }
 
+/// Outcome of [`Server::take_reader`].
+enum Turn {
+    /// This worker is the reader.
+    Read,
+    /// A queued request to answer (counted in the pool).
+    Job(pool::Job),
+    /// An extra worker idle too long: leave (counted out of the pool).
+    Leave,
+}
+
 /// Outcome of [`Server::read_request`].
 enum Fetched {
     /// A request of this length is in the buffer (counted in `inflight`).
@@ -1530,6 +1565,11 @@ mod pool {
                 self.queue.remove(&uid);
             }
             Some((uid, req))
+        }
+
+        /// Whether [`Share::pop`] would return a request.
+        fn runnable(&self, cap: usize, uid_cap: usize) -> bool {
+            self.total < cap && self.queue.keys().any(|&uid| self.busy(uid) < uid_cap)
         }
 
         fn cancel(&mut self, unique: u64) -> Option<Vec<u8>> {
@@ -1695,6 +1735,13 @@ mod pool {
                 req,
                 spawn: self.take_worker(),
             })
+        }
+
+        /// Whether [`Pool::next_job`] would return a request.
+        pub fn has_runnable(&self) -> bool {
+            self.queued > 0
+                && (self.local.runnable(usize::MAX, self.uid_cap)
+                    || self.remote.runnable(self.remote_cap, self.remote_uid_cap))
         }
 
         /// Remove the queued request `unique` (interrupted), if queued.
@@ -1871,9 +1918,15 @@ mod pool {
             assert_eq!(p.admit(Remote, 1, &req(202)), Admit::Queued);
             assert_eq!(p.remote.total, 8);
             // a download done: the uid with the fewest running goes first
+            assert!(!p.has_runnable());
             p.finish(Remote, 0);
+            assert!(p.has_runnable());
             assert_eq!(p.next_job(), job(Remote, 1, 202));
+            assert!(!p.has_runnable());
             p.finish(Remote, 0);
+            // uid 0's queued requests may run again: a second worker
+            // would be woken for them
+            assert!(p.has_runnable());
             assert_eq!(p.next_job(), job(Remote, 0, 6));
         }
 
