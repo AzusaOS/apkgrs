@@ -353,6 +353,9 @@ impl Db {
         let sub = db.sub(primary)?;
         let _ = db.shared.primary.set(sub);
         db.load_ldso_extra();
+        // the unsigned images are known before any lookup (later scans
+        // don't hold lookups up)
+        db.scan_unsigned();
         Ok(db)
     }
 
@@ -914,7 +917,7 @@ impl Db {
             }
         }
         // the images already known, and those known to be unreadable
-        let (mut found, mut bad, unchanged) = {
+        let (mut found, unchanged) = {
             let st = self.shared.unsigned.read_or_recover();
             let mut found = UnsignedMap::new();
             let mut rest = Vec::new();
@@ -934,9 +937,10 @@ impl Db {
             let kept: usize = found.values().map(BTreeMap::len).sum();
             let before: usize = st.by_archos.values().map(BTreeMap::len).sum();
             files = rest;
-            (found, Vec::new(), kept == before)
+            (found, kept == before)
         };
         let mut changed = !unchanged;
+        let mut bad = Vec::new();
         for (ao, full, path, size, key) in files {
             let fname = format!("{full}.squashfs");
             let (inodes, ldso) = match read_unsigned(&path) {
@@ -967,7 +971,7 @@ impl Db {
             let mut st = self.shared.unsigned.write_or_recover();
             st.bad.extend(bad);
             if changed {
-                st.by_archos = std::mem::take(&mut found);
+                st.by_archos = found;
             }
         }
         if changed {
