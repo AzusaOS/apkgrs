@@ -10,7 +10,7 @@
 //!
 //! reads files in `N` packages spread over the database (downloading what
 //! is read) and reports the memory they hold: charged to the budget (see
-//! `apkg::membudget`) and resident.
+//! `apkg::cache_used`) and resident.
 //!
 //! Each package is downloaded in full first (not timed). Every timed
 //! section then runs on a freshly opened [`Db`] (offline), so it starts
@@ -348,7 +348,7 @@ fn rss_kib() -> u64 {
 /// hash table and fixed state; walked: listings and attributes; read:
 /// caches), the total, and resident memory along the way.
 fn many(dir: &str, n: usize, budget_mib: Option<u64>) -> apkg::Result<()> {
-    use apkg::membudget::{cache_budget, cache_used, set_cache_budget};
+    use apkg::{cache_budget, cache_used, set_cache_budget};
     if let Some(b) = budget_mib {
         set_cache_budget(b << 20);
     }

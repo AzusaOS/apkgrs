@@ -53,6 +53,8 @@ struct Opts {
     load_unsigned: bool,
     /// Most disk space for the package cache, in bytes (0: no bound).
     cache_max: u64,
+    /// Memory budget for open packages' caches, process-wide (0: default).
+    cache_mem: u64,
     /// Least free space on the cache's filesystem, in percent (0: none).
     min_free: u8,
     /// Cap on what `min_free` asks for, in bytes (0: none).
@@ -79,6 +81,9 @@ fn usage() -> ! {
            -load_unsigned    serve unsigned squashfs images from <data>/unsigned (DANGEROUS)\n  \
            -cache_days <n>   hourly (and on SIGHUP), delete cached packages unused for\n  \
                              n days, fractions allowed; 0 keeps everything (default: 30)\n  \
+           -cache_mem <size> memory for open packages' caches (decompressed blocks,\n  \
+                             listings, hash tables), process-wide (default: 256M);\n  \
+                             past it the least recently used give theirs back\n  \
            -cache_max <size> evict least recently used cached packages when the cache\n  \
                              takes more than <size> bytes (K, M, G, T suffixes; default:\n  \
                              0, no bound)\n  \
@@ -106,6 +111,7 @@ fn parse_args() -> Opts {
         self_update: true,
         cache_age: DEFAULT_CACHE_AGE,
         cache_max: 0,
+        cache_mem: 0,
         min_free: 10,
         min_free_max: 2 << 30,
         load_unsigned: false,
@@ -141,6 +147,11 @@ fn parse_args() -> Opts {
             }
             "load_unsigned" => o.load_unsigned = true,
             "cache_max" => o.cache_max = parse_size(&val()).unwrap_or_else(|| usage()),
+            "cache_mem" => {
+                o.cache_mem = parse_size(&val())
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| usage())
+            }
             "min_free_max" => o.min_free_max = parse_size(&val()).unwrap_or_else(|| usage()),
             "min_free" => {
                 o.min_free = val()
@@ -357,6 +368,9 @@ fn main() {
     let data = opts.data.clone().unwrap_or(data);
     let base = opts.base.clone().unwrap_or(base);
 
+    if opts.cache_mem > 0 {
+        apkg::set_cache_budget(opts.cache_mem);
+    }
     let mut cfg = Config::new(&opts.db, &data);
     cfg.cache_max = opts.cache_max;
     cfg.cache_min_free = opts.min_free;

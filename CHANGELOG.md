@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Memory held by open packages (decompressed blocks, listings, hash
+  tables) is bounded process-wide: 256 MiB by default, `-cache_mem <size>`
+  for the daemon, `apkg::set_cache_budget` in the library. Past it, the
+  least recently used packages give back their caches first, then are
+  closed (and reopened from the local cache when next used). Touching 400
+  packages now holds about 240 MiB instead of over 700 MiB and growing.
+
 - `apkg::fuse::probe_program` and the `probe` example write the 32-bit
   probe programs the daemon runs to decide whether a 32-bit platform's
   libraries go in `ld.so.cache`. CI now runs them for real: the i386 one

@@ -68,8 +68,7 @@ mod http;
 mod json;
 mod jwt;
 mod ldcache;
-#[doc(hidden)]
-pub mod membudget;
+mod membudget;
 mod osarch;
 mod package;
 mod pkgfile;
@@ -97,6 +96,7 @@ pub use db::{Config, DEFAULT_CHANNEL, DEFAULT_PREFIX, Db, LATEST_CHANNEL, Lookup
 pub use error::{Error, Result};
 pub use http::{Fetcher, Response};
 pub use json::Value as JsonValue;
+pub use membudget::{DEFAULT_CACHE_BUDGET, cache_budget, cache_used, set_cache_budget};
 pub use osarch::{Arch, ArchOs, Os};
 pub use package::{Attr, DirEntry, FileKind, Package};
 pub use provides::Provided;
