@@ -8,6 +8,8 @@ on:
   push:
     branches: [master]
     paths: [site/**, .github/workflows/pages.yml]
+  pull_request:
+    paths: [site/**, .github/workflows/pages.yml]
   workflow_dispatch:
 
 permissions:
@@ -15,22 +17,53 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
-  deploy:
+  # Runs the script for real on a systemd machine, as a non-root user with
+  # sudo, then again to check the in-place upgrade keeps the mount.
+  test:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
       - name: Check the install script
         run: |
           sh -n site/install.sh
           shellcheck -s sh site/install.sh
+      - name: Install
+        run: sh site/install.sh
+      - name: Check the service serves /pkg/main
+        run: |
+          systemctl is-enabled apkg
+          systemctl is-active apkg
+          for i in $(seq 60); do
+            [ -e /pkg/main/ld.so.cache ] && break
+            sleep 1
+          done
+          ls -l /pkg/main/sys-libs.zlib.libs
+          ls /pkg/main/sys-libs.zlib.libs/
+          echo "$(systemctl show -p MainPID --value apkg)" > pid
+      - name: Reinstall (in-place restart)
+        run: |
+          sh site/install.sh
+          sleep 3
+          systemctl is-active apkg
+          [ "$(systemctl show -p MainPID --value apkg)" = "$(cat pid)" ]
+          ls /pkg/main/sys-libs.zlib.libs/
+      - name: Daemon log
+        if: always()
+        run: sudo journalctl -u apkg --no-pager
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
