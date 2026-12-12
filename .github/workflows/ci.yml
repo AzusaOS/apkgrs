@@ -117,6 +117,74 @@ jobs:
           name: vmtest-console
           path: ${{ runner.temp }}/vmtest/console.log
 
+  # The programs `apkg` runs at startup to learn whether 32-bit binaries
+  # run here (fuse::can_run): run each one for real on what it targets.
+  probe:
+    name: 32-bit probe programs (i386 native, ARM under qemu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: probe
+      - name: Write the probes; linux.386 must run on amd64
+        run: |
+          out=$(timeout 60 cargo run -q --features fuse --example probe -- "$RUNNER_TEMP/probe")
+          echo "$out"
+          echo "$out" | grep -q 'linux.386 binaries run: true' || { echo "::error::can_run(linux.386) is false on x86_64"; exit 1; }
+      - name: Check the ELF headers
+        run: |
+          check() { # file, `file` pattern, readelf Machine, flags pattern
+            f=$RUNNER_TEMP/probe/$1
+            file "$f"
+            file "$f" | grep -Eq "$2" || { echo "::error::$1: unexpected file type"; exit 1; }
+            readelf -h -l "$f" 2>"$RUNNER_TEMP/readelf.err" | tee "$RUNNER_TEMP/readelf.out"
+            if [ -s "$RUNNER_TEMP/readelf.err" ]; then
+              cat "$RUNNER_TEMP/readelf.err"; echo "::error::$1: readelf warnings"; exit 1
+            fi
+            h=$RUNNER_TEMP/readelf.out
+            grep -Eq 'Class: +ELF32' "$h" && grep -Eq "Data: +2's complement, little endian" "$h" \
+              && grep -Eq 'Type: +EXEC' "$h" && grep -Eq "Machine: +$3\$" "$h" \
+              && grep -Eq "Flags: +$4" "$h" && grep -Eq '^ +LOAD ' "$h" \
+              || { echo "::error::$1: unexpected ELF header"; exit 1; }
+          }
+          check probe-386 'ELF 32-bit LSB executable, Intel (80386|i386).*statically linked' 'Intel 80386' '0x0$'
+          check probe-arm 'ELF 32-bit LSB executable, ARM, EABI5.*statically linked' 'ARM' '0x5000000, Version5 EABI'
+      - name: Run the i386 probe natively
+        run: timeout 10 "$RUNNER_TEMP/probe/probe-386" && echo "exit 0"
+      - name: Install qemu-user
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Run the ARM probe under qemu-arm
+        run: timeout 10 qemu-arm-static "$RUNNER_TEMP/probe/probe-arm" && echo "exit 0"
+
+  # Informational: many aarch64 CPUs can't run 32-bit ARM code at all, so
+  # the answer may be no. The probe must still answer, without crashing
+  # or hanging.
+  probe-arm64:
+    name: 32-bit probe on arm64 (informational)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: probe
+      - name: Does linux.arm run here?
+        run: |
+          uname -m
+          grep -m1 -E '^(CPU architecture|Features)' /proc/cpuinfo || true
+          timeout 120 cargo run -q --features fuse --example probe -- "$RUNNER_TEMP/probe"
+      - name: Run the ARM probe directly
+        run: |
+          set +e
+          timeout 10 "$RUNNER_TEMP/probe/probe-arm"
+          echo "probe-arm: exit status $?"
+      - name: Unit tests (probe headers)
+        run: "cargo test --features fuse --lib -- sys::"
+
   docs:
     name: Docs
     runs-on: ubuntu-latest
