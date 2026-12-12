@@ -62,7 +62,7 @@ Options:
 | `-data <dir>` | `/var/lib/apkg` (root, or `/mnt/*/AZUSA/apkg` if present), `~/.cache/apkg` | index and package cache |
 | `-base <dir>` | `/pkg`, `~/pkg` | mount base |
 | `-prefix <url>` | `https://data.apkg.net/` | repository |
-| `-threads <n>` | `8` | FUSE worker threads |
+| `-threads <n>` | `8` | FUSE worker threads kept running; more are started while all are busy, up to max(64, `n`), and leave after 10 s idle |
 | `-channel <name>` | `stable` | release channel for version pins (`latest` ignores pins) |
 | `-no_ctrl` | | don't open the control socket |
 | `-no_self_update` | | don't install newer daemon builds from `azusa.apkg.core` |

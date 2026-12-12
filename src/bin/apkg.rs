@@ -70,7 +70,8 @@ fn usage() -> ! {
            -data <dir>       data/cache directory (default: /var/lib/apkg, or ~/.cache/apkg)\n  \
            -base <dir>       mount base directory (default: /pkg, or ~/pkg)\n  \
            -prefix <url>     repository URL prefix (default: {})\n  \
-           -threads <n>      FUSE worker threads (default: 8)\n  \
+           -threads <n>      FUSE worker threads kept running (default: 8); more are\n  \
+                             started while all are busy, up to max(64, n)\n  \
            -channel <name>   release channel for version pins (default: stable;\n  \
                              \"latest\" ignores pins)\n  \
            -no_ctrl          do not open the control socket\n  \

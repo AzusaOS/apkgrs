@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The FUSE server no longer stalls when requests wait for downloads:
+  workers are added while all are busy (up to 64, or `-threads` if more)
+  and leave after 10 s idle. One user may occupy at most 3/4 of them; their
+  further requests wait for their own, so other users stay served. The
+  kernel may have up to 512 readahead requests in flight (64 before), so
+  one user's slow reads no longer hold back everyone's. Requests are
+  answered 2–3× faster at low concurrency: one idle worker reads at a time
+  instead of waking all of them for each request.
 - Looking up `name.os.arch` for a platform the repository has no database
   for, or querying it by ioctl, no longer downloads anything each time: the
   failure is remembered for 10 minutes (30 seconds if the repository was
