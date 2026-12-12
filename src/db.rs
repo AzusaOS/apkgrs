@@ -3232,4 +3232,347 @@ mod tests {
             None
         );
     }
+
+    // ---- randomized robustness: what callers send ------------------------
+
+    /// A database of 40 names in 1 to 4 versions each, providing paths
+    /// under a few directories (some symlinks), with pins for some names.
+    /// Returns it with its package names and provided paths.
+    fn generated_db(name: &str, seed: u64) -> (Db, Vec<String>, Vec<String>) {
+        use crate::provides::fuzz::Rng;
+        const X: u64 = 0o755;
+        const L: u64 = (1 << 27) | 0o777;
+        let mut rng = Rng::new(seed);
+        let mut pkgs: Vec<(String, Vec<(String, u64, u64)>)> = Vec::new();
+        let mut pins: Vec<(String, String)> = Vec::new();
+        for i in 0..40 {
+            let base = format!(
+                "{}.pkg{i}.{}",
+                rng.pick(&["sys-libs", "dev-lang", "app-misc"]),
+                rng.pick(&["core", "libs", "doc"])
+            );
+            let major = 1 + rng.below(12);
+            for v in 0..1 + rng.below(4) {
+                let full = format!("{base}.{major}.{}.linux.amd64", v * 3 + rng.below(3));
+                let mut prov: Vec<(String, u64, u64)> = Vec::new();
+                for _ in 0..rng.below(6) {
+                    let dir =
+                        rng.pick(&["bin/", "lib64/", "man/man1/", "man/man3/", "share/x/y/", ""]);
+                    let path = format!("{dir}f{}", rng.below(30));
+                    if prov.iter().all(|(p, ..)| *p != path) {
+                        let mode = if rng.one_in(5) { L } else { X };
+                        prov.push((path, mode, rng.next() % 1000));
+                    }
+                }
+                pkgs.push((full, prov));
+            }
+            if rng.one_in(5) {
+                pins.push((base, major.to_string()));
+            }
+        }
+        let provs: Vec<Vec<(&str, u64, u64)>> = pkgs
+            .iter()
+            .map(|(_, p)| p.iter().map(|(s, m, z)| (s.as_str(), *m, *z)).collect())
+            .collect();
+        let list: Vec<ProvPkg<'_>> = pkgs
+            .iter()
+            .zip(&provs)
+            .map(|((n, _), p)| (n.as_str(), p.as_slice()))
+            .collect();
+        let pin_refs: Vec<(&str, &str)> =
+            pins.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let db = provides_db(name, &list, &pin_refs);
+        let mut paths: Vec<String> = pkgs
+            .iter()
+            .flat_map(|(_, p)| p.iter().map(|(s, ..)| s.clone()))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        (db, pkgs.into_iter().map(|(n, _)| n).collect(), paths)
+    }
+
+    /// The first `n` characters of `s`, `n` at random.
+    fn random_cut(rng: &mut crate::provides::fuzz::Rng, s: &str) -> String {
+        let n = rng.below(s.chars().count() + 1);
+        s.chars().take(n).collect()
+    }
+
+    #[test]
+    fn random_ioctls_answer_within_the_buffer() {
+        use crate::provides::fuzz::Rng;
+        use crate::provides::{
+            IOC_DATABASES, IOC_LIST, IOC_PACKAGES, IOC_PROVIDES, IOC_STATUS, MAX_BUF, handle_ioctl,
+            ioc, parse_databases, parse_packages, parse_reply, parse_status, request,
+        };
+        let (db, names, paths) = generated_db("fuzz-ioctl", 5);
+        let mut rng = Rng::new(6);
+        let start = Instant::now();
+        let mut answered = [0usize; 8];
+        for case in 0..20_000 {
+            // 0, 6 and 7 are no apkg request
+            let nr = rng.below(8) as u8;
+            let mut text = |rng: &mut Rng| match rng.below(6) {
+                0 => rng.pick(&paths).clone(),
+                1 => {
+                    let p = rng.pick(&paths).clone();
+                    random_cut(rng, &p)
+                }
+                2 => {
+                    let n = rng.pick(&names).clone();
+                    random_cut(rng, &n)
+                }
+                3 => rng.string(30),
+                4 if rng.one_in(20) => "a/".repeat(2049),
+                _ => String::new(),
+            };
+            let query = text(&mut rng).replace('\0', "");
+            let after = if rng.one_in(2) {
+                String::new()
+            } else {
+                text(&mut rng).replace('\0', "")
+            };
+            let platform = *rng.pick(&[
+                "",
+                "",
+                "linux.amd64",
+                "linux.arm64",
+                "any.any",
+                "linux",
+                "x.y",
+                "darwin.riscv64",
+                ".",
+            ]);
+            let need = 8 + query.len() + after.len() + platform.len() + 3;
+            let size = rng.below(MAX_BUF + 1).max(need);
+            let flags = rng.next() as u32 & 3;
+            let mut input = request(flags, &query, &after, platform, size).unwrap();
+            if rng.one_in(5) {
+                rng.mutate(&mut input);
+            }
+            // as the kernel sends them (one size for both ways), or not
+            let out_size = if rng.one_in(3) {
+                input.len()
+            } else {
+                rng.below(MAX_BUF + 2_000)
+            };
+            let cmd = if rng.one_in(10) {
+                rng.next() as u32
+            } else {
+                ioc(nr, input.len())
+            };
+            let t = Instant::now();
+            let r = handle_ioctl(&db, cmd, &input, out_size);
+            assert!(
+                t.elapsed() < Duration::from_secs(1),
+                "case {case}: slow ({:?})",
+                t.elapsed()
+            );
+            match r {
+                Ok(buf) => {
+                    assert!(
+                        buf.len() <= out_size.min(MAX_BUF),
+                        "case {case}: {} bytes for {out_size}",
+                        buf.len()
+                    );
+                    let nr = (cmd & 0xff) as u8;
+                    let decoded = match nr {
+                        IOC_PROVIDES | IOC_LIST => parse_reply(&buf).is_some(),
+                        IOC_PACKAGES => parse_packages(&buf).is_some(),
+                        IOC_DATABASES => parse_databases(&buf).is_some(),
+                        IOC_STATUS => parse_status(&buf).is_some(),
+                        _ => panic!("case {case}: request {nr} answered"),
+                    };
+                    assert!(decoded, "case {case}: reply does not decode");
+                    answered[nr as usize] += 1;
+                }
+                Err(e) => assert!([2, 6, 22, 25, 34].contains(&e), "case {case}: errno {e}"),
+            }
+        }
+        // every request was answered some of the time
+        for nr in 1..=5 {
+            assert!(answered[nr] > 20, "request {nr}: {answered:?}");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_buffer_smaller_than_the_reply_header_gets_no_reply() {
+        use crate::provides::{IOC_DATABASES, IOC_LIST, IOC_STATUS, request, serve};
+        let db = sample_db("tiny-buffer");
+        let req = request(0, "nothing/here", "", "", 64).unwrap();
+        // an empty listing would otherwise be an 8-byte header
+        assert_eq!(serve(&db, IOC_LIST, &req, 8).map(|b| b.len()), Ok(8));
+        for cap in 0..8 {
+            for nr in [IOC_LIST, IOC_STATUS, IOC_DATABASES] {
+                assert_eq!(
+                    serve(&db, nr, &req, cap),
+                    Err(34),
+                    "request {nr}, {cap} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paging_advances_and_covers_every_entry() {
+        use crate::provides::fuzz::Rng;
+        use crate::provides::{
+            IOC_LIST, IOC_PACKAGES, LIST_COLLAPSE, PACKAGES_ALL, parse_packages, parse_reply,
+            request, serve,
+        };
+        let (db, names, paths) = generated_db("fuzz-paging", 7);
+        let mut rng = Rng::new(8);
+        let start = Instant::now();
+        for case in 0..300 {
+            let prefix = match rng.below(4) {
+                0 => String::new(),
+                1 => {
+                    let p = rng.pick(&paths).clone();
+                    random_cut(&mut rng, &p)
+                }
+                _ => {
+                    let n = rng.pick(&names).clone();
+                    random_cut(&mut rng, &n)
+                }
+            };
+            // room for one entry at least, small enough for many pages
+            let cap = 136 + rng.below(1_000);
+            let ask = |nr, flags, after: &str| {
+                let req =
+                    request(flags, &prefix, after, "", 16 + prefix.len() + after.len()).unwrap();
+                serve(&db, nr, &req, cap).unwrap_or_else(|e| panic!("case {case}: errno {e}"))
+            };
+            for collapse in [false, true] {
+                let want = db
+                    .list_provided(H, &prefix, "", collapse, usize::MAX)
+                    .unwrap();
+                let flags = if collapse { LIST_COLLAPSE } else { 0 };
+                let mut got: Vec<crate::Provided> = Vec::new();
+                for round in 0.. {
+                    assert!(round <= want.len(), "case {case}: paging does not end");
+                    let after = got.last().map(|p| p.path.clone()).unwrap_or_default();
+                    let (page, more) = parse_reply(&ask(IOC_LIST, flags, &after)).unwrap();
+                    // strictly after the resume key, in order
+                    let mut prev = after;
+                    for p in &page {
+                        assert!(prev.is_empty() || p.path > prev, "case {case}");
+                        prev = p.path.clone();
+                    }
+                    got.extend(page);
+                    if !more {
+                        break;
+                    }
+                }
+                assert_eq!(got, want, "case {case}: {prefix:?} collapse {collapse}");
+            }
+            for all in [false, true] {
+                let want = db.list_packages(H, &prefix, "", all, usize::MAX).unwrap();
+                let flags = if all { PACKAGES_ALL } else { 0 };
+                let mut got: Vec<crate::provides::PackageInfo> = Vec::new();
+                for round in 0.. {
+                    assert!(round <= want.len(), "case {case}: paging does not end");
+                    let after = got.last().map(|p| p.name.clone()).unwrap_or_default();
+                    let (page, more) = parse_packages(&ask(IOC_PACKAGES, flags, &after)).unwrap();
+                    let mut prev = after;
+                    for p in &page {
+                        assert!(
+                            prev.is_empty() || cmp_collated(&p.name, &prev).is_gt(),
+                            "case {case}"
+                        );
+                        prev = p.name.clone();
+                    }
+                    got.extend(page);
+                    if !more {
+                        break;
+                    }
+                }
+                assert_eq!(got, want, "case {case}: {prefix:?} all {all}");
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn lookups_of_random_names_never_panic() {
+        use crate::provides::fuzz::Rng;
+        let (db, names, _) = generated_db("fuzz-lookup", 9);
+        let mut rng = Rng::new(10);
+        let oses = ["any", "linux", "darwin", "windows", "bsd", ""];
+        let archs = ["any", "386", "amd64", "arm", "arm64", "riscv64", "vax", ""];
+        let start = Instant::now();
+        let (mut roots, mut links) = (0, 0);
+        for case in 0..20_000 {
+            let full = rng.pick(&names).clone();
+            // a name cut at one of its dots
+            let dots: Vec<usize> = full.match_indices('.').map(|(i, _)| i).collect();
+            let cut = full[..*rng.pick(&dots)].to_string();
+            let name = match rng.below(7) {
+                0 => rng.string(80),
+                1 => full,
+                2 => cut,
+                3 | 4 => format!(
+                    "{}.{}.{}",
+                    if rng.one_in(2) { cut } else { full },
+                    rng.pick(&oses),
+                    rng.pick(&archs)
+                ),
+                5 => rng
+                    .pick(&["a.", ".", "x", "é."])
+                    .repeat(1 + rng.below(4096)),
+                _ => {
+                    // damaged bytes: the FUSE layer refuses names that are
+                    // not UTF-8, so only valid (lossy) strings get here
+                    let mut b = full.into_bytes();
+                    rng.mutate(&mut b);
+                    String::from_utf8_lossy(&b).into_owned()
+                }
+            };
+            let t = Instant::now();
+            let r = db.lookup(&name);
+            assert!(
+                t.elapsed() < Duration::from_secs(1),
+                "case {case}: slow ({:?})",
+                t.elapsed()
+            );
+            match r {
+                Ok(Lookup::LdsoCache) => assert_eq!(name, "ld.so.cache"),
+                Ok(Lookup::PackageRoot(p)) => {
+                    assert!(
+                        p.name() == name || name == format!("{}.linux.amd64", p.name()),
+                        "case {case}: {name:?} is {:?}",
+                        p.name()
+                    );
+                    roots += 1;
+                }
+                Ok(Lookup::PackageLink(p)) => {
+                    let bare = ArchOs::split_suffix(&name).map_or(name.as_str(), |(b, _)| b);
+                    assert!(
+                        p.name().starts_with(&name) || p.name().starts_with(bare),
+                        "case {case}: {name:?} links to {:?}",
+                        p.name()
+                    );
+                    links += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        // the names that exist were found
+        assert!(
+            roots > 2_000 && links > 2_000,
+            "{roots} roots, {links} links"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 }
