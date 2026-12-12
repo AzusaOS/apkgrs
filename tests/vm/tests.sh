@@ -65,6 +65,21 @@ check "ctl: ls recursive" sh -c "apkg-ctl ls bin/busy | cut -f1 | grep -qx bin/b
 check "ctl: the any databases were loaded" sh -c "apkg-ctl databases | grep -q '^any.any${TAB}main$TAB'"
 check "ctl: primary database listed" sh -c "apkg-ctl databases | grep -q '^linux.amd64${TAB}main$TAB.*${TAB}primary$'"
 check "ctl: unknown platform refused" sh -c "apkg-ctl -platform linux.vax packages; [ \$? = 2 ]"
+# `apkg -version` prints "apkg <version> (<date tag>)": the daemon reports
+# the same build
+VERSION=$(apkg -version | cut -d' ' -f2)
+BUILD=$(apkg -version | sed -n 's/.*(\(.*\))$/\1/p')
+status_is() { # status_is <apkg-ctl options...> -- <key> <value>
+    a=; while [ "$1" != -- ]; do a="$a $1"; shift; done; shift
+    # shellcheck disable=SC2086
+    apkg-ctl $a status | grep -qx "$1$TAB$2"
+}
+apkg-ctl status | sed 's/^/       status: /'
+check "ctl: status version $VERSION" status_is -- version "$VERSION"
+check "ctl: status build $BUILD (as apkg -version)" status_is -- build "$BUILD"
+check "ctl: status platform" status_is -- platform linux.amd64
+check "ctl: status database, channel" sh -c "apkg-ctl status | grep -qx 'database${TAB}main' && apkg-ctl status | grep -qx 'channel${TAB}stable'"
+check "ctl: status repository reachable" status_is -- repository reachable
 
 # ---- graceful restart -----------------------------------------------------
 echo "step: restart setup"
