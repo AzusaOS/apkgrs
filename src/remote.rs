@@ -11,7 +11,14 @@
 //! the state lock: the blocks being worked on are claimed as in flight, so
 //! a second reader of the same block waits for the first one's result
 //! instead of downloading it again, while readers of other blocks proceed.
+//!
+//! A thread may run in local-only mode (see [`local_only`]): whatever
+//! would wait for the network (a download, or a block another thread is
+//! downloading) fails at once instead, and the caller retries the request
+//! where waiting is fine. The FUSE server uses it to keep requests that
+//! can be answered from the cache from waiting behind downloads.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
@@ -82,6 +89,66 @@ impl Drop for Slot<'_> {
     }
 }
 
+thread_local! {
+    /// This thread runs in local-only mode (see [`local_only`]).
+    static LOCAL_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// ... and something it ran needed the network.
+    static NEEDED_NET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` in local-only mode: anything that would wait for the network
+/// (a block or hash table not in the local cache, a block another thread
+/// is downloading) fails at once instead. Returns `None` when that
+/// happened (whatever `f` returned is then meaningless: run it again
+/// normally), else what `f` returned. Nothing is cached as failed because
+/// of it.
+pub(crate) fn local_only<R>(f: impl FnOnce() -> R) -> Option<R> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL_ONLY.set(false);
+        }
+    }
+    LOCAL_ONLY.set(true);
+    NEEDED_NET.set(false);
+    let r = {
+        let _reset = Reset;
+        f()
+    };
+    (!NEEDED_NET.replace(false)).then_some(r)
+}
+
+/// Whether the current thread runs in local-only mode (see [`local_only`]).
+pub(crate) fn is_local_only() -> bool {
+    LOCAL_ONLY.get()
+}
+
+/// Whether, in local-only mode, something needed the network: an error
+/// returned meanwhile is not a real failure (not to be remembered).
+pub(crate) fn needed_network() -> bool {
+    LOCAL_ONLY.get() && NEEDED_NET.get()
+}
+
+/// Called before waiting for the network: in local-only mode, records that
+/// and returns the error to give up with.
+pub(crate) fn network_wait() -> Result<()> {
+    if LOCAL_ONLY.get() {
+        Err(refuse_wait())
+    } else {
+        Ok(())
+    }
+}
+
+/// In local-only mode: record that something had to wait (it may be for
+/// the network), and return the error to give up with.
+pub(crate) fn refuse_wait() -> Error {
+    NEEDED_NET.set(true);
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "needs the network (local-only mode)",
+    ))
+}
+
 /// The process-wide download limiter.
 static DOWNLOADS: Limiter = Limiter::new(MAX_DOWNLOADS);
 
@@ -132,11 +199,18 @@ impl Bits {
     }
 }
 
+/// [`Blocks::busy`] of a block nobody works on.
+const FREE: u8 = 0;
+/// [`Blocks::busy`] of a block claimed by a thread checking the local copy.
+const CHECKING: u8 = 1;
+/// [`Blocks::busy`] of a block claimed by a thread downloading it.
+const DOWNLOADING: u8 = 2;
+
 /// Mutable state of a [`RemoteFile`], under its lock.
 struct Blocks {
-    /// One flag per block: claimed by a thread that is checking or
-    /// downloading it (see [`Claim`]).
-    busy: Vec<bool>,
+    /// Per block: [`FREE`], or claimed by a thread that is [`CHECKING`] or
+    /// [`DOWNLOADING`] it (see [`Claim`]).
+    busy: Vec<u8>,
     /// Threads waiting for claimed blocks (on [`RemoteFile::cond`]).
     waiters: usize,
     /// Block right after the last fetched run (sequential detection).
@@ -179,8 +253,8 @@ struct Claim<'a> {
 impl<'a> Claim<'a> {
     /// Claim block `i`, which must be free.
     fn new(rf: &'a RemoteFile, st: &mut Blocks, i: usize) -> Claim<'a> {
-        debug_assert!(!st.busy[i]);
-        st.busy[i] = true;
+        debug_assert_eq!(st.busy[i], FREE);
+        st.busy[i] = CHECKING;
         Claim {
             rf,
             lo: i,
@@ -193,10 +267,10 @@ impl<'a> Claim<'a> {
     fn extend(&mut self, st: &mut Blocks, limit: usize) {
         while self.hi <= limit {
             let j = self.hi;
-            if self.rf.verified.get(j) || st.busy[j] || st.is_bad(j) {
+            if self.rf.verified.get(j) || st.busy[j] != FREE || st.is_bad(j) {
                 break;
             }
-            st.busy[j] = true;
+            st.busy[j] = CHECKING;
             self.hi += 1;
         }
     }
@@ -204,7 +278,7 @@ impl<'a> Claim<'a> {
     /// Release the claimed blocks from `hi` on.
     fn truncate(&mut self, st: &mut Blocks, hi: usize) {
         if hi < self.hi {
-            st.busy[hi..self.hi].fill(false);
+            st.busy[hi..self.hi].fill(FREE);
             self.hi = hi;
             if st.waiters > 0 {
                 self.rf.cond.notify_all();
@@ -215,7 +289,7 @@ impl<'a> Claim<'a> {
     /// Release the claimed blocks before `lo`.
     fn advance(&mut self, st: &mut Blocks, lo: usize) {
         if lo > self.lo {
-            st.busy[self.lo..lo].fill(false);
+            st.busy[self.lo..lo].fill(FREE);
             self.lo = lo;
             if st.waiters > 0 {
                 self.rf.cond.notify_all();
@@ -419,6 +493,7 @@ impl RemoteFile {
             file.read_at(&mut table, u64::from(header.table_offset))?
         };
         if n != table.len() || sig::sha256(&table) != header.table_hash {
+            network_wait()?;
             let slot = DOWNLOADS.acquire();
             table = get_range(
                 &net,
@@ -457,7 +532,7 @@ impl RemoteFile {
             hashes,
             verified: Bits::new(blocks),
             blocks: Mutex::new(Blocks {
-                busy: vec![false; blocks],
+                busy: vec![FREE; blocks],
                 waiters: 0,
                 next_seq: usize::MAX,
                 readahead: MIN_READAHEAD,
@@ -521,15 +596,18 @@ impl RemoteFile {
     }
 
     /// Wait until block `i` is not claimed by another thread; `None` when
-    /// it turned out verified.
-    fn wait_free<'a>(&'a self, i: usize) -> Option<MutexGuard<'a, Blocks>> {
+    /// it turned out verified. In local-only mode, a block being
+    /// downloaded is not waited for (see [`network_wait`]).
+    fn wait_free<'a>(&'a self, i: usize) -> Result<Option<MutexGuard<'a, Blocks>>> {
         let mut st = self.lock();
         loop {
             if self.verified.get(i) {
-                return None;
+                return Ok(None);
             }
-            if !st.busy[i] {
-                return Some(st);
+            match st.busy[i] {
+                FREE => return Ok(Some(st)),
+                DOWNLOADING => network_wait()?,
+                _ => {}
             }
             st.waiters += 1;
             st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -545,7 +623,7 @@ impl RemoteFile {
         let mut buf = Vec::new();
         let mut i = first;
         while i <= last {
-            let Some(mut st) = self.wait_free(i) else {
+            let Some(mut st) = self.wait_free(i)? else {
                 i += 1;
                 continue;
             };
@@ -569,6 +647,10 @@ impl RemoteFile {
             if st.is_bad(i) {
                 claim.release(&mut st);
                 return Err(self.bad_block(i));
+            }
+            if let Err(e) = network_wait() {
+                claim.release(&mut st);
+                return Err(e);
             }
             // block i is missing: fetch a run of missing blocks starting
             // here, extended past `last` by the read-ahead window, which
@@ -615,8 +697,15 @@ impl RemoteFile {
             }
             last = next;
         }
-        if last + 1 < hi {
-            claim.truncate(&mut self.lock(), last + 1);
+        {
+            // what is left is downloaded: local-only readers don't wait
+            // for it (see `wait_free`)
+            let mut st = self.lock();
+            claim.truncate(&mut st, last + 1);
+            st.busy[first..=last].fill(DOWNLOADING);
+            if st.waiters > 0 {
+                self.cond.notify_all();
+            }
         }
         let bad = self.fetch(first, last);
         let mut st = self.lock();
@@ -708,7 +797,7 @@ impl RemoteFile {
                 i += 1;
                 continue;
             }
-            if st.busy[i] {
+            if st.busy[i] != FREE {
                 skipped = true;
                 i += 1;
                 continue;
@@ -1089,7 +1178,7 @@ mod tests {
         // then downloads it itself
         assert_eq!(second.join().unwrap().unwrap(), expect(&f, 10));
         assert_eq!(f.mem.requests(), 2);
-        assert!(f.rf.lock().busy.iter().all(|&b| !b));
+        assert!(f.rf.lock().busy.iter().all(|&b| b == FREE));
     }
 
     #[test]
@@ -1166,5 +1255,52 @@ mod tests {
         assert!(f.rf.verified.all(0, 299));
         f.rf.net.set_offline(true);
         assert_eq!(read(&f.rf, 250).unwrap(), expect(&f, 250));
+    }
+
+    #[test]
+    fn local_only_reads_never_wait_for_the_network() {
+        let f = fixture("localonly", 300, Mem::default(), false);
+        read(&f.rf, 5).unwrap();
+        assert_eq!(f.mem.requests(), 1);
+        // verified blocks: answered
+        let rf = f.rf.clone();
+        let got = promptly(move || local_only(|| read(&rf, 5).unwrap()));
+        assert_eq!(got, Some(expect(&f, 5)));
+        // a missing block: given up at once, nothing downloaded, and the
+        // claim is released
+        let rf = f.rf.clone();
+        assert!(promptly(move || local_only(|| read(&rf, 200).is_err())).is_none());
+        assert_eq!(f.mem.requests(), 1);
+        assert!(f.rf.lock().busy.iter().all(|&b| b == FREE));
+        assert!(!needed_network() && !is_local_only());
+        // a block another thread is downloading is not waited for
+        f.mem.hold();
+        let slow = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || read(&rf, 250)
+        });
+        f.mem.wait_for_waiting(1);
+        let rf = f.rf.clone();
+        assert!(promptly(move || local_only(|| read(&rf, 250).is_err())).is_none());
+        // in normal mode, it is
+        let waiter = std::thread::spawn({
+            let rf = f.rf.clone();
+            move || read(&rf, 250)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        f.mem.open_gate();
+        assert_eq!(slow.join().unwrap().unwrap(), expect(&f, 250));
+        assert_eq!(waiter.join().unwrap().unwrap(), expect(&f, 250));
+        assert_eq!(f.mem.requests(), 2);
+        // blocks on disk but not verified yet (a new instance) are checked
+        // locally: no network needed
+        let g = fixture("localonly", 300, Mem::default(), true);
+        let rf = g.rf.clone();
+        assert_eq!(
+            promptly(move || local_only(|| read(&rf, 250).unwrap())),
+            Some(expect(&g, 250))
+        );
+        assert_eq!(g.mem.requests(), 0);
     }
 }

@@ -808,10 +808,40 @@ impl Package {
         if live.stamp.load(Ordering::Relaxed) != tick {
             live.stamp.store(tick, Ordering::Relaxed);
         }
-        if let State::Open(o) = &*live.state.read_or_recover() {
+        // In local-only mode (see `remote::local_only`) the state lock is
+        // not waited for: its holder may be opening the package, which can
+        // mean downloading its hash table.
+        let local_only = crate::remote::is_local_only();
+        if local_only {
+            match live.state.try_read() {
+                Ok(st) => {
+                    if let State::Open(o) = &*st {
+                        return Ok(o.clone());
+                    }
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    if let State::Open(o) = &*e.into_inner() {
+                        return Ok(o.clone());
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(crate::remote::refuse_wait());
+                }
+            }
+        } else if let State::Open(o) = &*live.state.read_or_recover() {
             return Ok(o.clone());
         }
-        let mut st = live.state.write_or_recover();
+        let mut st = if local_only {
+            match live.state.try_write() {
+                Ok(st) => st,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(crate::remote::refuse_wait());
+                }
+            }
+        } else {
+            live.state.write_or_recover()
+        };
         match &*st {
             State::Open(o) => return Ok(o.clone()),
             State::Failed(when, msg) if when.elapsed() < RETRY_AFTER => {
@@ -831,6 +861,9 @@ impl Package {
                 membudget::maybe_reclaim();
                 Ok(o)
             }
+            // it needs the network, which local-only mode refused: not a
+            // failure, it is opened again where waiting is fine
+            Err(e) if crate::remote::needed_network() => Err(e),
             Err(e) => {
                 crate::log!("apkgdb: failed to open package {}: {e}", self.name);
                 *st = State::Failed(Instant::now(), e.to_string());
@@ -1841,6 +1874,30 @@ mod tests {
             Arc::new(Net::new(None, true)),
         );
         (p, dir)
+    }
+
+    #[test]
+    fn local_only_does_not_wait_for_an_opening_package() {
+        let (p, dir) = package("localonly");
+        // being opened (or closed) by another thread: not waited for, and
+        // not remembered as a failure
+        {
+            let _opening = p.live.state.write().unwrap();
+            assert!(crate::remote::local_only(|| p.stat("/big").is_err()).is_none());
+        }
+        assert!(matches!(*p.live.state.read().unwrap(), State::Closed));
+        // free: opened and answered from the local image
+        let a = crate::remote::local_only(|| p.stat("/big").unwrap()).unwrap();
+        assert_eq!(a.size, 700_000);
+        {
+            let _closing = p.live.state.write().unwrap();
+            assert!(crate::remote::local_only(|| p.stat("/big").is_err()).is_none());
+        }
+        assert_eq!(
+            crate::remote::local_only(|| p.read_file("/mid").unwrap()),
+            Some(content(1001, 140_000))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
