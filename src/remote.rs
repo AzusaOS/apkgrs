@@ -25,6 +25,74 @@ use crate::pkgfile::{HEADER_LEN, Header};
 use crate::sig;
 use crate::sync::LockExt as _;
 
+/// Most HTTP requests for package data in flight at once, across every
+/// package of the process: however many readers miss, network use and the
+/// memory holding responses (at most this many runs of [`MAX_RUN_BYTES`])
+/// stay bounded. Readers beyond it wait for a slot.
+const MAX_DOWNLOADS: usize = 16;
+
+/// Bytes of package data downloaded by this process (verified or not).
+static DOWNLOADED: AtomicU64 = AtomicU64::new(0);
+
+/// Total bytes of package data this process downloaded so far: the cache
+/// grows by at most this much, which tells when to check its size again.
+#[allow(dead_code)]
+pub(crate) fn downloaded_total() -> u64 {
+    DOWNLOADED.load(Ordering::Relaxed)
+}
+
+/// A counting semaphore bounding requests in flight.
+pub(crate) struct Limiter {
+    used: Mutex<usize>,
+    cond: Condvar,
+    max: usize,
+}
+
+/// A slot of a [`Limiter`], given back when dropped.
+struct Slot<'a>(&'a Limiter);
+
+impl Limiter {
+    pub(crate) const fn new(max: usize) -> Limiter {
+        Limiter {
+            used: Mutex::new(0),
+            cond: Condvar::new(),
+            max,
+        }
+    }
+
+    /// Wait for a free slot and take it.
+    fn acquire(&self) -> Slot<'_> {
+        let mut used = self.used.lock_or_recover();
+        while *used >= self.max.max(1) {
+            used = self.cond.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += 1;
+        Slot(self)
+    }
+
+    #[cfg(test)]
+    fn in_use(&self) -> usize {
+        *self.used.lock_or_recover()
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock_or_recover() -= 1;
+        self.0.cond.notify_one();
+    }
+}
+
+/// The process-wide download limiter.
+static DOWNLOADS: Limiter = Limiter::new(MAX_DOWNLOADS);
+
+/// Fetch `len` bytes of `url` at `off`; the caller holds a [`Slot`].
+fn get_range(net: &Net, _slot: &Slot<'_>, url: &str, off: u64, len: u64) -> Result<Vec<u8>> {
+    let data = net.get_range(url, off, len)?;
+    DOWNLOADED.fetch_add(data.len() as u64, Ordering::Relaxed);
+    Ok(data)
+}
+
 /// Largest single range request, in bytes.
 const MAX_RUN_BYTES: u64 = 16 << 20;
 /// Read-ahead after a random miss, in bytes.
@@ -255,6 +323,8 @@ pub struct RemoteFile {
     cond: Condvar,
     /// Hash of a full block of zeros (what a missing block reads as).
     zero_hash: OnceLock<[u8; 32]>,
+    /// Bounds the downloads in flight ([`DOWNLOADS`] but in tests).
+    limiter: &'static Limiter,
 }
 
 impl std::fmt::Debug for RemoteFile {
@@ -320,6 +390,9 @@ impl RemoteFile {
         if old_len != size {
             f.set_len(size)?;
         }
+        // the modification time tells cache cleanup when the package was
+        // last opened, by any process (best effort)
+        let _ = f.set_modified(std::time::SystemTime::now());
         // a new (or emptied) file holds nothing worth comparing
         let fresh = old_len == 0;
         let file = pio::PFile::new(f);
@@ -347,7 +420,10 @@ impl RemoteFile {
             file.read_at(&mut table, u64::from(header.table_offset))?
         };
         if n != table.len() || sig::sha256(&table) != header.table_hash {
-            table = net.get_range(
+            let slot = DOWNLOADS.acquire();
+            table = get_range(
+                &net,
+                &slot,
                 url,
                 u64::from(header.table_offset),
                 u64::from(header.table_len),
@@ -391,6 +467,7 @@ impl RemoteFile {
             }),
             cond: Condvar::new(),
             zero_hash: OnceLock::new(),
+            limiter: &DOWNLOADS,
         }
     }
 
@@ -554,7 +631,10 @@ impl RemoteFile {
         let (lstart, llen) = self.block_range(last);
         let len = lstart + llen as u64 - start;
         let base = u64::from(self.header.data_offset);
-        let data = self.net.get_range(&self.url, base + start, len)?;
+        // the slot is held until the data is written: what waits in
+        // memory is bounded too
+        let slot = self.limiter.acquire();
+        let data = get_range(&self.net, &slot, &self.url, base + start, len)?;
         let bs = self.header.block_size as usize;
         let mut bad = Vec::new();
         for (k, chunk) in data.chunks(bs).enumerate() {
@@ -811,7 +891,7 @@ mod tests {
             block_size: BS as u32,
         };
         let net = Arc::new(Net::new(Some(mem.clone()), false));
-        let rf = RemoteFile::with_parts(
+        let mut rf = RemoteFile::with_parts(
             net,
             "mem://pkg",
             pio::PFile::new(f),
@@ -819,6 +899,8 @@ mod tests {
             mem.data.len() as u64,
             hashes,
         );
+        // its own: tests run in parallel, and hold requests
+        rf.limiter = Box::leak(Box::new(Limiter::new(MAX_DOWNLOADS)));
         Fixture {
             rf: Arc::new(rf),
             mem,
@@ -924,6 +1006,31 @@ mod tests {
         assert_eq!(slow.join().unwrap().unwrap(), expect(&f, 900));
         assert_eq!(other.join().unwrap().unwrap(), expect(&f, 400));
         assert_eq!(f.mem.requests(), 3);
+    }
+
+    #[test]
+    fn downloads_in_flight_are_bounded() {
+        let mut f = fixture("bounded", 1000, Mem::default(), false);
+        let limiter: &'static Limiter = Box::leak(Box::new(Limiter::new(2)));
+        Arc::get_mut(&mut f.rf).unwrap().limiter = limiter;
+        f.mem.hold();
+        let readers: Vec<_> = (0..6)
+            .map(|k| {
+                let rf = f.rf.clone();
+                std::thread::spawn(move || read(&rf, k * 150))
+            })
+            .collect();
+        f.mem.wait_for_waiting(2);
+        std::thread::sleep(Duration::from_millis(100));
+        // two requests went out, the other readers wait for a slot
+        assert_eq!(f.mem.requests(), 2);
+        assert_eq!(limiter.in_use(), 2);
+        f.mem.open_gate();
+        for (k, t) in readers.into_iter().enumerate() {
+            assert_eq!(t.join().unwrap().unwrap(), expect(&f, k * 150));
+        }
+        assert_eq!(f.mem.requests(), 6);
+        assert_eq!(limiter.in_use(), 0);
     }
 
     #[test]
