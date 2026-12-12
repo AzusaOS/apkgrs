@@ -1391,6 +1391,7 @@ impl Db {
         if let Some(pkg) = store
             .hint(p)
             .and_then(|i| self.shared.inodes.slot(i))
+            .filter(|slot| slot.hash == p.hash)
             .and_then(Slot::package)
         {
             return Ok(pkg);
