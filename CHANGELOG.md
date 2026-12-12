@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/AzusaOS/apkgrs/compare/v0.0.10...v0.0.11) - 2026-12-12
+
+### Other
+
+- point each library at its newest package
+- drop the differences from the Go version
+- Install script on GitHub Pages
+
 ### Added
 
 - An install script, published on GitHub Pages:
