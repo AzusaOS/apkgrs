@@ -19,8 +19,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use abi::{FileAttr, InHeader, Out, u32_at, u64_at};
@@ -28,7 +28,7 @@ use abi::{FileAttr, InHeader, Out, u32_at, u64_at};
 use crate::db::{self, Db, Node};
 use crate::error::Error;
 use crate::package::FileKind;
-use crate::sync::RwLockExt as _;
+use crate::sync::LockExt as _;
 use crate::sys;
 use oscall::event::Interest;
 use oscall::event::unix::poll_entry;
@@ -70,9 +70,23 @@ const ROOT_NEGATIVE_TTL: u64 = 1;
 /// names alike), and of attributes that never change for an inode,
 /// seconds. Package contents are immutable for the life of an inode.
 const PKG_TTL: u64 = 3600;
-/// Background requests (readahead, async reads) the kernel may queue.
-const MAX_BACKGROUND: u16 = 64;
-const CONGESTION_THRESHOLD: u16 = 48;
+/// Background requests (readahead, async reads) the kernel may have in
+/// flight. Nearly every read of a file not in the page cache is one, and
+/// those of every user share this limit: it must stay well above what one
+/// user can tie up in this server (see [`pool`]), or a user whose reads
+/// wait for downloads holds the kernel back from sending anyone's reads.
+/// The kernel lowers it for a daemon without CAP_SYS_ADMIN to
+/// `/proc/sys/fs/fuse/max_user_bgreq` (a few hundred per GiB of RAM).
+const MAX_BACKGROUND: u16 = 512;
+const CONGESTION_THRESHOLD: u16 = 384;
+/// Most workers alive at once (at least the configured count). Workers
+/// beyond the configured count are started when every worker is busy:
+/// a request may wait for a download for up to 30 s, and those must not
+/// keep cached requests from being answered.
+const MAX_WORKERS: usize = 64;
+/// A worker started beyond the configured count leaves after this long
+/// without a request.
+const IDLE_EXIT: Duration = Duration::from_secs(10);
 
 /// Mount options.
 #[derive(Debug, Clone)]
@@ -318,12 +332,20 @@ pub struct Server {
     /// (a refused READDIR is ignored by some `ls`).
     no_open: AtomicBool,
     initialized: AtomicBool,
-    /// Held (shared) by a worker from before it reads a request until the
-    /// request is answered; taken exclusively before handing the
-    /// connection over, so no request can be lost in between.
-    gate: RwLock<()>,
+    /// Requests read and not answered yet, counted from before the read
+    /// (so a request being read counts). The handover sets `stopping`,
+    /// then waits for this to drop to zero: a worker increments it before
+    /// checking `stopping` and reading, so either it sees `stopping` and
+    /// reads nothing, or the handover waits for its request. Queued
+    /// requests (see [`pool`]) count until answered.
+    inflight: AtomicUsize,
     /// Set while handing over: workers stop reading requests.
     stopping: AtomicBool,
+    /// Worker accounting, per-uid limits and queued requests.
+    pool: Mutex<pool::Pool>,
+    /// Signalled when the reader slot is free (idle workers wait on it)
+    /// and when a worker exits.
+    pool_cv: Condvar,
     /// Signalled to wake the workers waiting in `poll`.
     wake: File,
     /// When the last request was read, in milliseconds since `started`.
@@ -397,8 +419,10 @@ impl Server {
             minor: AtomicU32::new(0),
             no_open: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
-            gate: RwLock::new(()),
+            inflight: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
+            pool: Mutex::new(pool::Pool::new(1, MAX_WORKERS)),
+            pool_cv: Condvar::new(),
             wake: sys::eventfd().expect("eventfd"),
             last_request: AtomicU64::new(0),
             started: Instant::now(),
@@ -488,11 +512,15 @@ impl Server {
         let fd = self.mount.dev.as_raw_fd();
         let dev = handle(&*self.mount.dev);
         // Stop reading requests and wait for every request being answered.
-        // Workers hold the gate across read *and* reply, so once we own it
-        // no request is sitting unanswered in this process.
+        // Workers count a request in `inflight` from before they read it
+        // until it is answered (queued ones included), so once it is zero
+        // with `stopping` set no request is sitting unanswered in this
+        // process, and none will be read.
         self.stopping.store(true, Ordering::SeqCst);
         let _ = (&self.wake).write(&1u64.to_ne_bytes());
-        let _gate = self.gate.write_or_recover();
+        while self.inflight.load(Ordering::SeqCst) != 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let resume = || {
             let _ = oscall::io::set_inheritable(dev, false);
             let _ = oscall::io::set_nonblocking(dev, true);
@@ -547,103 +575,265 @@ impl Server {
     }
 
     /// Process requests with `threads` workers until the filesystem is
-    /// unmounted.
+    /// unmounted. More workers are started while every worker is busy, up
+    /// to [`MAX_WORKERS`] (or `threads` if more), and leave once idle.
     pub fn run(self: &Arc<Self>, threads: usize) {
-        let mut handles = Vec::new();
-        for i in 1..threads.max(1) {
+        let threads = threads.max(1);
+        *self.pool.lock_or_recover() = pool::Pool::new(threads, MAX_WORKERS.max(threads));
+        for i in 1..threads {
             let s = self.clone();
-            if let Ok(h) = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name(format!("fuse-{i}"))
-                .spawn(move || s.worker())
+                .spawn(move || s.worker(false))
+                .is_err()
             {
-                handles.push(h);
+                self.pool.lock_or_recover().exit();
             }
         }
-        self.worker();
+        self.worker(false);
         IN_WORKER.set(false);
-        for h in handles {
-            let _ = h.join();
+        // every worker leaves once the kernel closes the channel
+        let mut p = self.pool.lock_or_recover();
+        while p.threads() > 0 {
+            p = self.pool_cv.wait(p).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn worker(&self) {
-        IN_WORKER.set(true);
-        let mut buf = vec![0u8; BUF_SIZE];
-        let (dev, wake) = (handle(&*self.mount.dev), handle(&self.wake));
-        loop {
-            let mut fds = [
-                poll_entry(&dev, Interest::READABLE),
-                poll_entry(&wake, Interest::READABLE),
-            ];
-            if let Err(e) = oscall::event::poll(&mut fds, None).map_err(io::Error::from) {
-                if e.raw_os_error() == Some(EINTR) {
-                    continue;
-                }
-                crate::log!("apkgfs: poll on /dev/fuse failed: {e}");
-                return;
+    /// Start one more worker, already counted by [`pool::Pool::admit`].
+    fn spawn_worker(self: &Arc<Self>) {
+        let s = self.clone();
+        if std::thread::Builder::new()
+            .name("fuse-x".into())
+            .spawn(move || s.worker(true))
+            .is_err()
+        {
+            self.pool.lock_or_recover().exit();
+            self.pool_cv.notify_all();
+        }
+    }
+
+    /// Wait until this worker may read requests: one worker at a time
+    /// does, so a request wakes one thread, not every idle one. Returns
+    /// false if an `extra` worker should leave instead (idle too long).
+    fn take_reader(&self, extra: bool) -> bool {
+        let mut p = self.pool.lock_or_recover();
+        let since = Instant::now();
+        while p.reading {
+            if extra && since.elapsed() >= IDLE_EXIT && p.can_shrink() {
+                p.exit();
+                drop(p);
+                self.pool_cv.notify_all();
+                return false;
             }
-            // A handover is starting: wait on the gate until it is over
-            // (exec, or resumed after a failed exec).
-            if self.stopping.load(Ordering::SeqCst) {
-                drop(self.gate.read_or_recover());
-                if self.stopping.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                continue;
-            }
-            // The gate is held from the read until the reply is sent.
-            let _gate = self.gate.read_or_recover();
-            if self.stopping.load(Ordering::SeqCst) {
-                continue;
-            }
-            let n = match (&*self.mount.dev).read(&mut buf) {
-                Ok(n) => n,
-                Err(e) => match e.raw_os_error() {
-                    // EAGAIN: another worker took the request
-                    Some(ENOENT) | Some(EINTR) | Some(EAGAIN) => continue,
-                    Some(ENODEV) => return,
-                    _ => {
-                        crate::log!("apkgfs: read from /dev/fuse failed: {e}");
-                        return;
-                    }
-                },
-            };
-            self.last_request
-                .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
-            let req = &buf[..n];
-            let Some(h) = InHeader::parse(req) else {
-                continue;
-            };
-            let body = &req[abi::IN_HEADER_LEN.min(req.len())..];
-            // A panic while answering (a bug, a package that trips the
-            // squashfs reader) must still answer: the caller would otherwise
-            // wait forever, unkillable. The worker goes on serving.
-            let reply =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(&h, body)))
-                    .unwrap_or_else(|_| {
-                        crate::log!(
-                            "apkgfs: request {} on inode {} panicked, answered EIO",
-                            h.opcode,
-                            h.nodeid
-                        );
-                        Self::err(&h, EIO)
-                    });
-            if let Some(reply) = reply {
-                self.send(&reply);
-                if h.opcode == abi::READ {
-                    // keep the larger buffer for the next READ
-                    let old = READ_BUF.take();
-                    READ_BUF.set(if reply.capacity() >= old.capacity() {
-                        reply
-                    } else {
-                        old
-                    });
-                }
-            }
-            if h.opcode == abi::DESTROY {
-                return;
+            p.waiting += 1;
+            let (g, _) = self
+                .pool_cv
+                .wait_timeout(p, IDLE_EXIT)
+                .unwrap_or_else(|e| e.into_inner());
+            p = g;
+            p.waiting -= 1;
+        }
+        p.reading = true;
+        true
+    }
+
+    /// Give the reader slot up (with the pool locked), waking a worker
+    /// waiting for it.
+    fn release_reader(&self, mut p: MutexGuard<'_, pool::Pool>) {
+        p.reading = false;
+        let wake = p.waiting > 0;
+        drop(p);
+        if wake {
+            self.pool_cv.notify_one();
+        }
+    }
+
+    /// Read one request into `buf`, as the reader. Requests are counted in
+    /// `inflight` from before the read (see the field).
+    fn read_request(&self, buf: &mut [u8], extra: bool) -> Fetched {
+        if self.stopping.load(Ordering::SeqCst) {
+            // a handover is under way: wait until it is over (exec, or
+            // resumed after a failed exec)
+            std::thread::sleep(Duration::from_millis(1));
+            return Fetched::Again;
+        }
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        if self.stopping.load(Ordering::SeqCst) {
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            return Fetched::Again;
+        }
+        // Read first: under load a request is usually waiting, and the
+        // poll is only needed when there is none.
+        let err = match (&*self.mount.dev).read(buf) {
+            Ok(n) => return Fetched::Got(n),
+            Err(e) => e,
+        };
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        match err.raw_os_error() {
+            Some(EAGAIN) => {}
+            // ENOENT: the request was interrupted before we read it
+            Some(ENOENT) | Some(EINTR) => return Fetched::Again,
+            Some(ENODEV) => return Fetched::Exit,
+            _ => {
+                crate::log!("apkgfs: read from /dev/fuse failed: {err}");
+                return Fetched::Exit;
             }
         }
+        let (dev, wake) = (handle(&*self.mount.dev), handle(&self.wake));
+        let mut fds = [
+            poll_entry(&dev, Interest::READABLE),
+            poll_entry(&wake, Interest::READABLE),
+        ];
+        // an extra worker reading wakes up now and then to see if it
+        // should leave
+        let timeout = extra.then_some(IDLE_EXIT);
+        match oscall::event::poll(&mut fds, timeout).map_err(io::Error::from) {
+            Ok(0) if extra => Fetched::Timeout,
+            Ok(_) => Fetched::Again,
+            Err(e) if e.raw_os_error() == Some(EINTR) => Fetched::Again,
+            Err(e) => {
+                crate::log!("apkgfs: poll on /dev/fuse failed: {e}");
+                Fetched::Exit
+            }
+        }
+    }
+
+    fn worker(self: &Arc<Self>, extra: bool) {
+        IN_WORKER.set(true);
+        let mut buf = vec![0u8; BUF_SIZE];
+        loop {
+            if !self.take_reader(extra) {
+                return;
+            }
+            // Read until a request needs this worker; requests answered
+            // at once (forgets, interrupts) or queued keep it reading.
+            let (n, h) = loop {
+                let n = match self.read_request(&mut buf, extra) {
+                    Fetched::Got(n) => n,
+                    Fetched::Again => continue,
+                    Fetched::Timeout => {
+                        let mut p = self.pool.lock_or_recover();
+                        if !p.can_shrink() {
+                            continue;
+                        }
+                        p.exit();
+                        p.reading = false;
+                        drop(p);
+                        self.pool_cv.notify_all();
+                        return;
+                    }
+                    Fetched::Exit => {
+                        let mut p = self.pool.lock_or_recover();
+                        p.exit();
+                        p.reading = false;
+                        drop(p);
+                        // the next worker takes the slot and sees the
+                        // same error, or sees it should stay
+                        self.pool_cv.notify_all();
+                        return;
+                    }
+                };
+                self.last_request
+                    .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let Some(h) = InHeader::parse(&buf[..n]) else {
+                    self.inflight.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                };
+                match h.opcode {
+                    abi::FORGET | abi::BATCH_FORGET => {
+                        self.inflight.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    abi::INTERRUPT => {
+                        self.interrupt(&buf[abi::IN_HEADER_LEN.min(n)..n]);
+                        self.inflight.fetch_sub(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    // the handshake and the end: nothing else is running
+                    abi::INIT | abi::DESTROY => {
+                        self.answer(&h, &buf[..n]);
+                        if h.opcode == abi::DESTROY {
+                            let mut p = self.pool.lock_or_recover();
+                            p.exit();
+                            p.reading = false;
+                            drop(p);
+                            self.pool_cv.notify_all();
+                            return;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mut p = self.pool.lock_or_recover();
+                match p.admit(h.uid, &buf[..n]) {
+                    pool::Admit::Run { spawn } => {
+                        self.release_reader(p);
+                        if spawn {
+                            self.spawn_worker();
+                        }
+                        break (n, h);
+                    }
+                    // this uid has its share of workers: the request waits
+                    // for one of them, and this worker reads on
+                    pool::Admit::Queued => continue,
+                }
+            };
+            self.answer(&h, &buf[..n]);
+            // then the requests of the same uid queued meanwhile
+            let mut next = self.pool.lock_or_recover().finish(h.uid);
+            while let Some(req) = next {
+                // parsed before it was queued
+                if let Some(qh) = InHeader::parse(&req) {
+                    self.answer(&qh, &req);
+                }
+                next = self.pool.lock_or_recover().finish(h.uid);
+            }
+        }
+    }
+
+    /// INTERRUPT: a request still queued is answered `EINTR` at once and
+    /// dropped (the caller was killed or interrupted). One being answered
+    /// is left alone: its answer follows.
+    fn interrupt(&self, body: &[u8]) {
+        let Some(target) = u64_at(body, 0) else {
+            return;
+        };
+        let req = self.pool.lock_or_recover().cancel(target);
+        if req.is_some() {
+            self.send(&abi::reply(target, -EINTR, &[]));
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Answer the request `req` (header included) and count it answered.
+    fn answer(&self, h: &InHeader, req: &[u8]) {
+        let body = &req[abi::IN_HEADER_LEN.min(req.len())..];
+        // A panic while answering (a bug, a package that trips the
+        // squashfs reader) must still answer: the caller would otherwise
+        // wait forever, unkillable. The worker goes on serving.
+        let reply =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(h, body)))
+                .unwrap_or_else(|_| {
+                    crate::log!(
+                        "apkgfs: request {} on inode {} panicked, answered EIO",
+                        h.opcode,
+                        h.nodeid
+                    );
+                    Self::err(h, EIO)
+                });
+        if let Some(reply) = reply {
+            self.send(&reply);
+            if h.opcode == abi::READ {
+                // keep the larger buffer for the next READ
+                let old = READ_BUF.take();
+                READ_BUF.set(if reply.capacity() >= old.capacity() {
+                    reply
+                } else {
+                    old
+                });
+            }
+        }
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn send(&self, msg: &[u8]) {
@@ -1115,6 +1305,253 @@ impl Server {
             Ok(a) if mask & X_OK != 0 && a.mode & 0o111 == 0 => Self::err(h, EACCES),
             Ok(_) => Self::ok(h, &[]),
             Err(e) => Self::err(h, Self::errno(&e)),
+        }
+    }
+}
+
+/// Outcome of [`Server::read_request`].
+enum Fetched {
+    /// A request of this length is in the buffer (counted in `inflight`).
+    Got(usize),
+    /// Nothing read: try again.
+    Again,
+    /// Nothing to read for [`IDLE_EXIT`]: an extra worker may leave.
+    Timeout,
+    /// The connection is gone (unmounted) or broken: leave.
+    Exit,
+}
+
+/// Worker accounting: how many workers there are and what they do, and
+/// how many requests of each uid they are answering.
+///
+/// Requests that wait for the network (a package block or hash table not
+/// in the cache, a database download) hold a worker for up to tens of
+/// seconds, so workers are added while every one is busy, up to `max`.
+/// A single uid may occupy at most `uid_cap` (3/4) of them: further
+/// requests of that uid are queued and answered by its own workers as
+/// they finish, so the last quarter stays free for everyone else.
+/// Queued requests are bounded in number and bytes; past that they are
+/// answered at once, over the cap, rather than refused (the workers stay
+/// bounded by `max`).
+mod pool {
+    use std::collections::{HashMap, VecDeque};
+
+    /// Most requests waiting for a worker of their uid.
+    const MAX_QUEUED: usize = 4096;
+    /// Most bytes of requests waiting.
+    const MAX_QUEUED_BYTES: usize = 16 << 20;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Admit {
+        /// Answer it now; `spawn`: start a worker (already counted), as
+        /// none is left to read requests.
+        Run { spawn: bool },
+        /// Queued (copied): it is returned by [`Pool::finish`] later.
+        Queued,
+    }
+
+    #[derive(Debug)]
+    pub struct Pool {
+        /// Workers that stay when idle.
+        base: usize,
+        max: usize,
+        uid_cap: usize,
+        threads: usize,
+        /// Workers not answering a request.
+        idle: usize,
+        /// A worker is reading requests (only one does at a time).
+        pub reading: bool,
+        /// Idle workers waiting to read.
+        pub waiting: usize,
+        /// Requests being answered, by uid.
+        busy: HashMap<u32, usize>,
+        queue: HashMap<u32, VecDeque<Vec<u8>>>,
+        queued: usize,
+        queued_bytes: usize,
+    }
+
+    impl Pool {
+        pub fn new(base: usize, max: usize) -> Pool {
+            let max = max.max(base).max(1);
+            Pool {
+                base,
+                max,
+                uid_cap: (max * 3 / 4).max(1),
+                threads: base,
+                idle: base,
+                reading: false,
+                waiting: 0,
+                busy: HashMap::new(),
+                queue: HashMap::new(),
+                queued: 0,
+                queued_bytes: 0,
+            }
+        }
+
+        pub fn threads(&self) -> usize {
+            self.threads
+        }
+
+        /// Whether an idle worker may leave.
+        pub fn can_shrink(&self) -> bool {
+            self.threads > self.base
+        }
+
+        /// An idle worker leaves (or failed to start).
+        pub fn exit(&mut self) {
+            self.threads -= 1;
+            self.idle -= 1;
+        }
+
+        /// An idle worker read `req`, a request of `uid`: answer it now, or
+        /// queue it if the uid has its share of workers busy.
+        pub fn admit(&mut self, uid: u32, req: &[u8]) -> Admit {
+            let busy = self.busy.entry(uid).or_insert(0);
+            if *busy >= self.uid_cap
+                && self.queued < MAX_QUEUED
+                && self.queued_bytes + req.len() <= MAX_QUEUED_BYTES
+            {
+                self.queue.entry(uid).or_default().push_back(req.to_vec());
+                self.queued += 1;
+                self.queued_bytes += req.len();
+                return Admit::Queued;
+            }
+            *busy += 1;
+            self.idle -= 1;
+            let spawn = self.idle == 0 && self.threads < self.max;
+            if spawn {
+                self.threads += 1;
+                self.idle += 1;
+            }
+            Admit::Run { spawn }
+        }
+
+        /// A worker answered a request of `uid`: it takes the next queued
+        /// request of that uid, if any, else becomes idle.
+        pub fn finish(&mut self, uid: u32) -> Option<Vec<u8>> {
+            if let Some(q) = self.queue.get_mut(&uid)
+                && let Some(req) = q.pop_front()
+            {
+                if q.is_empty() {
+                    self.queue.remove(&uid);
+                }
+                self.queued -= 1;
+                self.queued_bytes -= req.len();
+                // same uid: its busy count is unchanged
+                return Some(req);
+            }
+            if let Some(b) = self.busy.get_mut(&uid) {
+                *b -= 1;
+                if *b == 0 {
+                    self.busy.remove(&uid);
+                }
+            }
+            self.idle += 1;
+            None
+        }
+
+        /// Remove the queued request `unique` (interrupted), if queued.
+        pub fn cancel(&mut self, unique: u64) -> Option<Vec<u8>> {
+            let (uid, i) = self.queue.iter().find_map(|(uid, q)| {
+                q.iter()
+                    .position(|r| super::u64_at(r, 8) == Some(unique))
+                    .map(|i| (*uid, i))
+            })?;
+            let q = self.queue.get_mut(&uid)?;
+            let req = q.remove(i)?;
+            if q.is_empty() {
+                self.queue.remove(&uid);
+            }
+            self.queued -= 1;
+            self.queued_bytes -= req.len();
+            Some(req)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn req(unique: u64) -> Vec<u8> {
+            let mut r = vec![0u8; 40];
+            r[8..16].copy_from_slice(&unique.to_ne_bytes());
+            r
+        }
+
+        #[test]
+        fn grows_when_every_worker_is_busy() {
+            let mut p = Pool::new(2, 4);
+            assert_eq!(p.admit(1, &req(1)), Admit::Run { spawn: false });
+            // the last idle worker takes a request: one more is started
+            assert_eq!(p.admit(2, &req(2)), Admit::Run { spawn: true });
+            assert_eq!(p.threads(), 3);
+            assert_eq!(p.admit(3, &req(3)), Admit::Run { spawn: true });
+            assert_eq!(p.threads(), 4);
+            // at the cap: no more workers
+            assert_eq!(p.admit(4, &req(4)), Admit::Run { spawn: false });
+            assert_eq!(p.threads(), 4);
+            for uid in 1..=4 {
+                assert_eq!(p.finish(uid), None);
+            }
+            // the extra workers may leave, the base ones stay
+            assert!(p.can_shrink());
+            p.exit();
+            p.exit();
+            assert!(!p.can_shrink());
+            assert_eq!((p.threads(), p.idle), (2, 2));
+            assert!(p.busy.is_empty());
+        }
+
+        #[test]
+        fn one_uid_gets_three_quarters() {
+            let mut p = Pool::new(8, 8);
+            assert_eq!(p.uid_cap, 6);
+            for i in 0..6 {
+                assert!(matches!(p.admit(1000, &req(i)), Admit::Run { .. }));
+            }
+            // the uid's next requests wait, other uids still get workers
+            assert_eq!(p.admit(1000, &req(6)), Admit::Queued);
+            assert_eq!(p.admit(1000, &req(7)), Admit::Queued);
+            assert!(matches!(p.admit(0, &req(8)), Admit::Run { .. }));
+            assert!(matches!(p.admit(1001, &req(9)), Admit::Run { .. }));
+            assert_eq!(p.idle, 0);
+            // a worker of uid 1000 finishing takes its queued requests, in order
+            assert_eq!(p.finish(1000), Some(req(6)));
+            assert_eq!(p.finish(1000), Some(req(7)));
+            assert_eq!(p.finish(1000), None);
+            assert_eq!(p.idle, 1);
+            assert_eq!((p.queued, p.queued_bytes), (0, 0));
+            assert!(p.queue.is_empty());
+        }
+
+        #[test]
+        fn queue_is_bounded() {
+            let mut p = Pool::new(2, 2);
+            assert!(matches!(p.admit(5, &req(0)), Admit::Run { .. }));
+            for i in 1..=MAX_QUEUED as u64 {
+                assert_eq!(p.admit(5, &req(i)), Admit::Queued);
+            }
+            // full: answered at once, over the cap
+            assert_eq!(p.admit(5, &req(99999)), Admit::Run { spawn: false });
+            assert_eq!(p.busy[&5], 2);
+            let big = vec![0u8; MAX_QUEUED_BYTES + 1];
+            let mut p = Pool::new(2, 2);
+            assert!(matches!(p.admit(5, &req(0)), Admit::Run { .. }));
+            assert!(matches!(p.admit(5, &big), Admit::Run { .. }));
+        }
+
+        #[test]
+        fn interrupted_requests_leave_the_queue() {
+            let mut p = Pool::new(1, 1);
+            assert!(matches!(p.admit(7, &req(1)), Admit::Run { .. }));
+            assert_eq!(p.admit(7, &req(2)), Admit::Queued);
+            assert_eq!(p.admit(7, &req(3)), Admit::Queued);
+            assert_eq!(p.cancel(1), None); // being answered, not queued
+            assert_eq!(p.cancel(2), Some(req(2)));
+            assert_eq!(p.cancel(2), None);
+            assert_eq!(p.finish(7), Some(req(3)));
+            assert_eq!(p.finish(7), None);
+            assert_eq!((p.queued, p.queued_bytes, p.idle), (0, 0, 1));
         }
     }
 }
