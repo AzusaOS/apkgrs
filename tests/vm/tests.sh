@@ -147,9 +147,159 @@ check "user: run python from the user mount" user_python
 kill -TERM "$(apkg_pid 1000)"
 check "user: unmounted on SIGTERM" wait_for 30 sh -c "! grep -q ' $UM fuse' /proc/mounts"
 
-# ---- bad state: live mount, SIGKILL, aborted connection -------------------
+# ---- more daemons, each with its own data dir and mount -------------------
+# (the root daemon on /pkg/main keeps running; these are stopped by pid
+# before the sections below, which find the root daemon with apkg_pid)
+now() { cut -d' ' -f1 /proc/uptime; }
+# cache_kib <dir>: disk space of the package files below <dir>, KiB
+cache_kib() { find "$1" -name '*.apkg' -exec du -k {} + | awk '{ s += $1 } END { print s + 0 }'; }
+avail_kib() { df -Pk "$1" | awk 'NR == 2 { print $4 }'; }
+nthreads() { ls "/proc/$1/task" | wc -l; }
+# new_data <dir>: a data dir with the index of $DATA (no download needed)
+new_data() { mkdir -p "$1/main" && cp $DATA/*.apkgdb "$1/"; }
+# old_file <path> <KiB> <year>: a cached package file last used in <year>
+# (trimming only looks at names, sizes and times of files no package has
+# open)
+old_file() {
+    mkdir -p "$(dirname "$1")"
+    dd if=/dev/zero of="$1" bs=1k count="$2" 2> /dev/null
+    touch -d "$3-01-01 00:00:00" "$1"
+}
+# stop <pid> <mount>: SIGTERM, then wait for the unmount and the exit
+stop() {
+    kill -TERM "$1"
+    wait_for 30 sh -c "! grep -q ' $2 fuse' /proc/mounts" || fail "stop: $2 still mounted"
+    wait_for 30 gone "$1" || fail "stop: daemon $1 still running"
+    wait "$1" 2> /dev/null
+}
 # gone <pid>: exited (a zombie counts)
 gone() { [ ! -d "/proc/$1" ] || [ "$(cut -d' ' -f3 "/proc/$1/stat")" = Z ]; }
+T_MORE=$(now)
+
+# ---- cache bound: -cache_max ---------------------------------------------
+# three idle files (700 KiB) over a 256 KiB bound: trimmed at startup, least
+# recently used first, until under the bound
+echo "step: cache_max"
+CB=/tmp/cb CBM=/tmp/cbase/main CBLOG=/tmp/apkg-cachemax.log
+new_data $CB
+old_file $CB/main/test/a.apkg 200 2001
+old_file $CB/main/test/b.apkg 400 2002
+old_file $CB/main/test/c.apkg 100 2003
+apkg -no_self_update -no_ctrl -data $CB -base /tmp/cbase -cache_max 256K -min_free 0 > $CBLOG 2>&1 &
+CBPID=$!
+check "cache_max: mounted" wait_for 60 mounted $CBM
+check "cache_max: trimmed at startup" wait_for 30 sh -c "grep 'cache over its bound: evicted 2 ' $CBLOG"
+check "cache_max: least recently used evicted, under the bound" sh -c "
+    ls -l $CB/main/test; [ ! -e $CB/main/test/a.apkg ] && [ ! -e $CB/main/test/b.apkg ] &&
+    [ -e $CB/main/test/c.apkg ] && [ \$(find $CB/main -name '*.apkg' -exec du -k {} + | awk '{ s += \$1 } END { print s }') -le 256 ]"
+# downloads trigger a trim (every min(256 MiB, cache_max / 16), at least
+# 1 MiB): read a 7 MB package; it is in use, so it stays though over the bound
+old_file $CB/main/test/d.apkg 400 2004
+echo "step: cache_max: read dev-libs.openssl.libs"
+check "cache_max: read a package through the mount" sh -c "
+    cd $CBM/dev-libs.openssl.libs/ && find . -type f -exec cat {} + > /dev/null"
+T_READ=$(now)
+SSL=$(find $CB/main -name 'dev-libs.openssl.libs.*.apkg')
+check "cache_max: downloads trigger a trim" wait_for 30 sh -c "
+    [ \$(grep -c 'cache over its bound: evicted' $CBLOG) -ge 2 ] && [ ! -e $CB/main/test/c.apkg ] && [ ! -e $CB/main/test/d.apkg ]"
+check "cache_max: package used in the last minute kept over the bound" sh -c "
+    [ -n '$SSL' ] && [ -e '$SSL' ] && [ \$(du -k '$SSL' | cut -f1) -gt 256 ]"
+echo "       cache: $(cache_kib $CB/main) KiB; $(grep 'cache over its bound' $CBLOG | tail -1)"
+# the rest of this test, once the package is idle for a minute, comes after
+# the next ones
+
+# ---- cache bound: -min_free -------------------------------------------------
+# a 1 MiB tmpfs for the package files (the index stays outside), 700 KiB of
+# idle files in it; a target of 300 KiB more free space than there is
+echo "step: min_free"
+MF=/tmp/mf MFLOG=/tmp/apkg-minfree.log
+new_data $MF
+mount -t tmpfs -o size=1024k tmpfs $MF/main
+old_file $MF/main/test/a.apkg 200 2001
+old_file $MF/main/test/b.apkg 400 2002
+old_file $MF/main/test/c.apkg 100 2003
+A0=$(avail_kib $MF/main)
+echo "       $A0 KiB free on $MF/main, asking for $((A0 + 300)) KiB"
+# an unreachable repository: nothing else writes there
+apkg -no_self_update -no_ctrl -data $MF -base /tmp/mfbase -prefix http://127.0.0.1:1/ \
+    -min_free 90 -min_free_max $((A0 + 300))K > $MFLOG 2>&1 &
+MFPID=$!
+check "min_free: mounted" wait_for 60 mounted /tmp/mfbase/main
+check "min_free: trimmed at startup" wait_for 30 grep -q 'cache over its bound: evicted' $MFLOG
+check "min_free: least recently used evicted, free space restored" sh -c "
+    df -Pk $MF/main; ls -l $MF/main/test; [ ! -e $MF/main/test/a.apkg ] && [ ! -e $MF/main/test/b.apkg ] &&
+    [ -e $MF/main/test/c.apkg ] && [ \$(df -Pk $MF/main | awk 'NR == 2 { print \$4 }') -ge $((A0 + 300)) ]"
+stop $MFPID /tmp/mfbase/main
+umount $MF/main
+rm -rf $MF /tmp/mfbase
+
+# ---- per-uid fairness of the FUSE workers -----------------------------------
+# The repository accepts connections and never answers: reads of uncached
+# packages block. An unprivileged user starts 80 of them, more than the 64
+# workers there may be; one uid may hold at most 3/4 of them (the rest of
+# its requests are queued), so root's reads of cached packages are still
+# answered at once.
+echo "step: fairness"
+FD=/tmp/fair FM=/tmp/fbase/main FLOG=/tmp/apkg-fair.log
+new_data $FD
+for p in $PKG0_CACHE $PKG1_CACHE; do mkdir -p "$(dirname $FD/main/$p)" && cp $DATA/main/$p $FD/main/$p; done
+# the handlers' unusual sleep time tells them apart
+setsid nc -lk -p 8099 -e sleep 597 > /dev/null 2>&1 &
+NCPID=$!
+release() { kill "$NCPID" 2> /dev/null; pkill -f 'sleep 597'; }
+apkg -no_self_update -no_ctrl -data $FD -base /tmp/fbase -prefix http://127.0.0.1:8099/ -min_free 0 > $FLOG 2>&1 &
+FPID=$!
+check "fair: mounted" wait_for 60 mounted $FM
+sed "s#$M/#$FM/#" /test/expected.sha256 | grep -e " $FM/$PKG0/" -e " $FM/$PKG1/" > /tmp/fair.sha256
+check "fair: cached packages read without the repository" timeout 60 sha256sum -c -s /tmp/fair.sha256
+apkg-ctl -base /tmp/fbase -platform linux.amd64 packages app- | cut -f1 | head -80 > /tmp/fair.pkgs
+check "fair: 80 uncached packages to read" sh -c "[ \$(wc -l < /tmp/fair.pkgs) -eq 80 ]"
+T0=$(nthreads $FPID)
+rm -f /tmp/fair.done
+as_user "for p in \$(cat /tmp/fair.pkgs); do (ls $FM/\$p/ > /dev/null 2>&1; echo \$p >> /tmp/fair.done) & done; wait" &
+USERPID=$!
+# every worker the user may have is busy waiting for the repository
+check "fair: the user's reads hold the workers" wait_for 60 sh -c "[ \$(ls /proc/$FPID/task | wc -l) -ge 48 ]"
+echo "       daemon threads: $T0 before, $(nthreads $FPID) with the user's reads waiting"
+drop_caches
+cat > /tmp/fair-root.sh << EOF
+max=0
+for f in \$(cut -d' ' -f3 /tmp/fair.sha256); do
+    t0=\$(cut -d' ' -f1 /proc/uptime)
+    stat "\$f" > /dev/null && cat "\$f" > /dev/null || exit 1
+    t1=\$(cut -d' ' -f1 /proc/uptime)
+    max=\$(awk "BEGIN { d = \$t1 - \$t0; print ((d > \$max) ? d : \$max) }")
+done
+echo "slowest stat and read of a cached file: \${max}s"
+sha256sum -c -s /tmp/fair.sha256 && awk "BEGIN { exit !(\$max < 1) }"
+EOF
+check "fair: root's reads answered meanwhile, each under 1 s" timeout 60 sh /tmp/fair-root.sh
+sed 's/^/       /' /tmp/check.out
+check "fair: the user's reads were still waiting" sh -c "[ ! -s /tmp/fair.done ] && [ \$(ls /proc/$FPID/task | wc -l) -ge 48 ]"
+# about 50 workers (48 busy for the user, one reading); without the cap the
+# user would hold all 64. $T0 - 8: the daemon's threads that are not workers
+check "fair: the user's share is capped (3/4 of 64 workers)" sh -c "[ \$(ls /proc/$FPID/task | wc -l) -le $((T0 - 8 + 60)) ]"
+release
+check "fair: queued requests answered once the repository fails" wait_for 90 sh -c "[ \$(wc -l < /tmp/fair.done) -eq 80 ]"
+wait $USERPID 2> /dev/null
+check "fair: status says the repository is unreachable" status_is -base /tmp/fbase -- repository unreachable
+check "fair: extra workers leave when idle" wait_for 90 sh -c "[ \$(ls /proc/$FPID/task | wc -l) -le $T0 ]"
+echo "       daemon threads: $(nthreads $FPID)"
+stop $FPID $FM
+rm -rf $FD /tmp/fbase /tmp/fair-root.sh
+
+# ---- cache bound: -cache_max, continued ---------------------------------------
+# the package read above, idle for a minute, goes too on the next trim
+# (SIGHUP runs one)
+echo "step: cache_max: idle package evicted"
+while awk "BEGIN { exit !($(now) - $T_READ < 62) }"; do sleep 1; done
+hup_trimmed() { kill -HUP $CBPID; sleep 5; [ ! -e "$SSL" ] && [ "$(cache_kib $CB/main)" -le 256 ]; }
+check "cache_max: idle package evicted, cache back under the bound" wait_for 60 hup_trimmed
+stop $CBPID $CBM
+rm -rf $CB /tmp/cbase
+echo "step: more daemons: $(awk "BEGIN { print $(now) - $T_MORE }") s"
+
+# ---- bad state: live mount, SIGKILL, aborted connection -------------------
 check "state: a second daemon refuses the live mount" sh -c "
     if timeout 60 apkg -no_self_update -no_ctrl -data $DATA -base /pkg > /tmp/apkg-2nd.log 2>&1; then exit 1; fi
     grep -q 'already mounted' /tmp/apkg-2nd.log || { cat /tmp/apkg-2nd.log; false; }"
