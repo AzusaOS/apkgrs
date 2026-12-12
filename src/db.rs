@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,7 +26,7 @@ use crate::ldcache;
 use crate::osarch::ArchOs;
 use crate::package::Package;
 use crate::store::{PinUpdate, Store};
-use crate::sync::{LockExt as _, RwLockExt as _};
+use crate::sync::{AppendVec, LockExt as _, Published, RwLockExt as _};
 use crate::timefmt;
 
 /// Default repository URL prefix.
@@ -171,8 +171,10 @@ struct Shared {
     /// The primary database (set by `Db::open`), reached without a lock.
     primary: OnceLock<Arc<SubDb>>,
     /// Inode numbers and the packages they belong to.
-    inodes: RwLock<Inodes>,
-    subs: RwLock<HashMap<ArchOs, Arc<SubDb>>>,
+    inodes: Inodes,
+    /// The opened databases (replaced whole when one is added: that is
+    /// rare, reads are frequent).
+    subs: Published<HashMap<ArchOs, Arc<SubDb>>>,
     /// One lock per platform whose database is being loaded: a platform
     /// is loaded (downloaded) once at a time, others are not held up.
     sub_load: Mutex<HashMap<ArchOs, Arc<Mutex<()>>>>,
@@ -180,10 +182,15 @@ struct Shared {
     /// tried again, and why (see [`Db::sub`]).
     sub_failed: Mutex<HashMap<ArchOs, (Instant, Error)>>,
     notify: RwLock<Option<NotifyFn>>,
-    channel: RwLock<String>,
+    /// Read by every partial lookup in a database with pins.
+    channel: Published<String>,
     net: Arc<Net>,
-    /// Unsigned local images, when `Config::unsigned` is set.
-    unsigned: RwLock<UnsignedState>,
+    /// Unsigned local images, when `Config::unsigned` is set: full name →
+    /// image, per platform (replaced whole by a scan that finds changes).
+    unsigned: Published<UnsignedMap>,
+    /// Files of the unsigned directory that could not be read as squashfs,
+    /// by key: not retried (nor logged again) until they change.
+    unsigned_bad: Mutex<std::collections::HashSet<[u8; 32]>>,
     /// When the unsigned directory is due for a rescan, in milliseconds
     /// since `epoch`; the thread that moves it forward scans.
     unsigned_due: std::sync::atomic::AtomicU64,
@@ -203,38 +210,110 @@ const SUB_FAILED_RETRY: Duration = Duration::from_secs(30);
 /// [`Db::unload_idle`]) and made again on demand: what stays per package
 /// ever looked up is a [`Slot`], bounded by the number of packages in the
 /// loaded indexes.
-#[derive(Default)]
+///
+/// Every FUSE request resolves its inode here (see [`Db::node`]), and
+/// every lookup finds its package's slot: those reads take no shared lock.
+/// Slots are only ever added, at a fixed place ([`AppendVec`]); what
+/// changes in a slot (the package object) has a lock of its own.
 struct Inodes {
-    /// Next free inode.
-    next: u64,
-    /// Every package given inodes (never removed: numbers stay given).
-    slots: Vec<Slot>,
-    /// start inode → slot
-    by_ino: BTreeMap<u64, usize>,
-    /// package hash (key of an unsigned image) → slot
-    by_hash: HashMap<[u8; 32], usize, ShaHash>,
+    /// Every package given inodes, by slot number (never removed: numbers
+    /// stay given).
+    slots: AppendVec<Slot>,
+    /// (start inode, slot number), by increasing start inode: slots
+    /// allocated in order (all of them, but for restored ones out of
+    /// order).
+    by_ino: AppendVec<(u64, u32)>,
+    /// start inode → slot number, of the slots whose start is below one of
+    /// `by_ino` when they are added (restored out of order): rare.
+    by_ino_extra: RwLock<BTreeMap<u64, u32>>,
+    /// Whether `by_ino_extra` has anything (read without its lock).
+    has_extra: AtomicBool,
+    /// Next free inode (changed with `write` held).
+    next: AtomicU64,
+    /// Changes (slots added, packages registered): one at a time.
+    write: Mutex<InodesWrite>,
+}
+
+/// What only changes of [`Inodes`] use.
+#[derive(Default)]
+struct InodesWrite {
+    /// package hash (key of an unsigned image) → slot number
+    by_hash: HashMap<[u8; 32], u32, ShaHash>,
 }
 
 impl Inodes {
-    fn by_hash(&self, hash: &[u8; 32]) -> Option<&Slot> {
-        self.by_hash.get(hash).map(|&i| &self.slots[i])
+    fn new() -> Inodes {
+        Inodes {
+            slots: AppendVec::default(),
+            by_ino: AppendVec::default(),
+            by_ino_extra: RwLock::new(BTreeMap::new()),
+            has_extra: AtomicBool::new(false),
+            next: AtomicU64::new(FIRST_PKG_INO),
+            write: Mutex::new(InodesWrite::default()),
+        }
     }
 
-    fn by_hash_mut(&mut self, hash: &[u8; 32]) -> Option<&mut Slot> {
-        self.by_hash.get(hash).map(|&i| &mut self.slots[i])
+    fn slot(&self, i: u32) -> Option<&Slot> {
+        self.slots.get(i as usize)
     }
 
-    /// The slot whose range has `ino`, if any (its count is not checked).
+    /// The slot whose range has `ino`, if any (its count is not checked):
+    /// the one with the highest start at or below `ino`.
     fn owner(&self, ino: u64) -> Option<&Slot> {
-        let (_, &i) = self.by_ino.range(..=ino).next_back()?;
-        Some(&self.slots[i])
+        // among the slots allocated in order
+        let n = self.by_ino.partition_point(|&(start, _)| start <= ino);
+        let mut best = n.checked_sub(1).and_then(|i| self.by_ino.get(i)).copied();
+        if self.has_extra.load(Ordering::Acquire) {
+            let extra = self.by_ino_extra.read_or_recover();
+            if let Some((&start, &i)) = extra.range(..=ino).next_back()
+                && best.is_none_or(|(s, _)| start >= s)
+            {
+                // (at the same start, the later slot wins)
+                best = Some((start, i));
+            }
+        }
+        self.slot(best?.1)
     }
 
-    fn insert(&mut self, slot: Slot) {
-        self.next = self.next.max(slot.start + u64::from(slot.count) + 1);
-        self.by_hash.insert(slot.hash, self.slots.len());
-        self.by_ino.insert(slot.start, self.slots.len());
-        self.slots.push(slot);
+    /// Add `slot` (with `write` held, as `w`); returns its number.
+    fn insert(&self, w: &mut InodesWrite, slot: Slot) -> u32 {
+        let (start, hash) = (slot.start, slot.hash);
+        let end = start + u64::from(slot.count) + 1;
+        let n = self.slots.len();
+        let i = u32::try_from(n).expect("fewer than 2^32 slots");
+        if self.slots.push(slot) != n {
+            unreachable!("slots are added with the write lock held");
+        }
+        let in_order = match self.by_ino.len() {
+            0 => true,
+            l => self
+                .by_ino
+                .get(l - 1)
+                .is_some_and(|&(last, _)| start > last),
+        };
+        if in_order {
+            self.by_ino.push((start, i));
+        } else {
+            self.by_ino_extra.write_or_recover().insert(start, i);
+            self.has_extra.store(true, Ordering::Release);
+        }
+        w.by_hash.insert(hash, i);
+        self.next.fetch_max(end, Ordering::Relaxed);
+        i
+    }
+
+    /// Every slot by start inode (at the same start, the later slot), with
+    /// the next free inode, as one consistent snapshot.
+    fn by_start(&self) -> (BTreeMap<u64, &Slot>, u64) {
+        let _w = self.write.lock_or_recover();
+        let mut m: BTreeMap<u64, &Slot> = BTreeMap::new();
+        for &(start, i) in self.by_ino.iter() {
+            m.extend(self.slot(i).map(|s| (start, s)));
+        }
+        for (&start, &i) in self.by_ino_extra.read_or_recover().iter() {
+            m.extend(self.slot(i).map(|s| (start, s)));
+        }
+        (m, self.next.load(Ordering::Relaxed))
     }
 }
 
@@ -273,6 +352,20 @@ struct Slot {
     archos: ArchOs,
     /// Inodes of the image (the range has one more: the symlink first).
     count: u32,
+    /// Its package object, if any (read-locked by every request for one
+    /// of its inodes: they don't wait for each other).
+    live: RwLock<Live>,
+}
+
+impl Slot {
+    /// The instance, if there is one.
+    fn package(&self) -> Option<Arc<Package>> {
+        self.live.read_or_recover().pkg.upgrade()
+    }
+}
+
+/// The package object of a [`Slot`].
+struct Live {
     /// The instance, while anything holds it.
     pkg: Weak<Package>,
     /// Holds the instance until it is idle (see [`Db::unload_idle`]).
@@ -295,23 +388,15 @@ struct UnsignedImage {
     ldso: Vec<ldcache::Entry>,
 }
 
-/// The unsigned images found in `Config::unsigned`.
-#[derive(Default)]
-struct UnsignedState {
-    /// full name → (file key, package), per platform
-    by_archos: UnsignedMap,
-    /// Files that could not be read as squashfs, by key: not retried (nor
-    /// logged again) until they change.
-    bad: std::collections::HashSet<[u8; 32]>,
-}
-
 /// How often the unsigned directory is rescanned, at most.
 const UNSIGNED_RESCAN: Duration = Duration::from_secs(1);
 
 /// The database of one platform.
 pub struct SubDb {
     archos: ArchOs,
-    store: RwLock<Store>,
+    /// The index: replaced whole by an update (lookups in progress finish
+    /// with the one they started with).
+    store: Published<Store>,
     /// The merged ld.so.cache, built on first use (most library users never
     /// read it) and dropped when what it is built from changes.
     ldso: RwLock<Option<Arc<Vec<u8>>>>,
@@ -340,23 +425,21 @@ impl Db {
     /// copy yet.
     pub fn open(cfg: Config) -> Result<Db> {
         std::fs::create_dir_all(&cfg.path)?;
-        let channel = RwLock::new(cfg.channel.clone());
+        let channel = Published::new(cfg.channel.clone());
         let net = Arc::new(Net::new(cfg.fetcher.0.clone(), cfg.offline));
         let db = Db {
             shared: Arc::new(Shared {
                 channel,
                 cfg,
                 primary: OnceLock::new(),
-                inodes: RwLock::new(Inodes {
-                    next: FIRST_PKG_INO,
-                    ..Default::default()
-                }),
-                subs: RwLock::new(HashMap::new()),
+                inodes: Inodes::new(),
+                subs: Published::new(HashMap::new()),
                 sub_load: Mutex::new(HashMap::new()),
                 sub_failed: Mutex::new(HashMap::new()),
                 notify: RwLock::new(None),
                 net,
-                unsigned: RwLock::new(UnsignedState::default()),
+                unsigned: Published::new(UnsignedMap::new()),
+                unsigned_bad: Mutex::new(Default::default()),
                 unsigned_due: Default::default(),
                 epoch: Instant::now(),
             }),
@@ -374,8 +457,7 @@ impl Db {
     /// Load the databases of [`Config::ldso_extra`] not loaded yet.
     fn load_ldso_extra(&self) {
         for &ao in &self.shared.cfg.ldso_extra {
-            if ao == self.shared.cfg.archos || self.shared.subs.read_or_recover().contains_key(&ao)
-            {
+            if ao == self.shared.cfg.archos || self.shared.subs.read().contains_key(&ao) {
                 continue;
             }
             if let Err(e) = self.sub(ao) {
@@ -401,13 +483,13 @@ impl Db {
 
     /// Active release channel.
     pub fn channel(&self) -> String {
-        self.shared.channel.read_or_recover().clone()
+        self.shared.channel.read().clone()
     }
 
     /// Switch the release channel used to resolve partial names. Applies
     /// to every platform's database.
     pub fn set_channel(&self, channel: &str) {
-        *self.shared.channel.write_or_recover() = channel.to_string();
+        self.shared.channel.replace(Arc::new(channel.to_string()));
     }
 
     /// Set the virtual-file change callback.
@@ -434,7 +516,7 @@ impl Db {
         {
             return Ok(p.clone());
         }
-        if let Some(s) = self.shared.subs.read_or_recover().get(&ao) {
+        if let Some(s) = self.shared.subs.read().get(&ao) {
             return Ok(s.clone());
         }
         self.failed_before(ao)?;
@@ -447,7 +529,7 @@ impl Db {
             .or_default()
             .clone();
         let _g = lock.lock_or_recover();
-        if let Some(s) = self.shared.subs.read_or_recover().get(&ao) {
+        if let Some(s) = self.shared.subs.read().get(&ao) {
             return Ok(s.clone());
         }
         self.failed_before(ao)?;
@@ -486,7 +568,7 @@ impl Db {
     fn load_sub(&self, ao: ArchOs) -> Result<Arc<SubDb>> {
         let sub = Arc::new(SubDb {
             archos: ao,
-            store: RwLock::new(Store::load(self.store_path(ao))),
+            store: Published::new(Store::load(self.store_path(ao))),
             ldso: RwLock::new(None),
             ldso_gen: Default::default(),
             ldso_build: Mutex::new(()),
@@ -507,7 +589,11 @@ impl Db {
                 }
             }
         }
-        self.shared.subs.write_or_recover().insert(ao, sub.clone());
+        self.shared.subs.update(|m| {
+            let mut m = m.clone();
+            m.insert(ao, sub.clone());
+            m
+        });
         Ok(sub)
     }
 
@@ -525,7 +611,7 @@ impl Db {
 
     /// Platforms with an opened database.
     pub fn subs(&self) -> Vec<ArchOs> {
-        let mut v: Vec<ArchOs> = self.shared.subs.read_or_recover().keys().copied().collect();
+        let mut v: Vec<ArchOs> = self.shared.subs.read().keys().copied().collect();
         v.sort();
         v
     }
@@ -559,20 +645,14 @@ impl Db {
 
     pub fn databases(&self) -> Vec<crate::provides::DatabaseInfo> {
         let primary = self.shared.cfg.archos;
-        let subs: Vec<Arc<SubDb>> = self
-            .shared
-            .subs
-            .read_or_recover()
-            .values()
-            .cloned()
-            .collect();
+        let subs: Vec<Arc<SubDb>> = self.shared.subs.read().values().cloned().collect();
         let mut out: Vec<_> = subs
             .iter()
             .map(|s| crate::provides::DatabaseInfo {
                 name: self.name().to_string(),
                 archos: s.archos,
                 version: s.version(),
-                packages: s.store.read_or_recover().len() as u64,
+                packages: s.store.read().len() as u64,
                 primary: s.archos == primary,
             })
             .collect();
@@ -611,13 +691,7 @@ impl Db {
         // retry those that failed to load (offline at start)
         self.shared.sub_failed.lock_or_recover().clear();
         self.load_ldso_extra();
-        let subs: Vec<Arc<SubDb>> = self
-            .shared
-            .subs
-            .read_or_recover()
-            .values()
-            .cloned()
-            .collect();
+        let subs: Vec<Arc<SubDb>> = self.shared.subs.read().values().cloned().collect();
         let mut changed = false;
         let mut err = None;
         for s in subs {
@@ -649,7 +723,7 @@ impl Db {
         let token = String::from_utf8_lossy(&token).trim().to_string();
         if token == "NEW" {
             // repository exists but has no database yet
-            sub.store.read_or_recover().mark_checked();
+            sub.store.read().mark_checked();
             return Ok(false);
         }
         let t = jwt::verify_db_token(&token)?;
@@ -661,7 +735,7 @@ impl Db {
             .ok_or_else(|| Error::Integrity("invalid version in signed jwt".into()))?
             .to_string();
         if version == current {
-            sub.store.read_or_recover().mark_checked();
+            sub.store.read().mark_checked();
             return Ok(false);
         }
 
@@ -727,10 +801,7 @@ impl Db {
         } else {
             PinUpdate::Replace(parsed.pins)
         };
-        let added = sub
-            .store
-            .write_or_recover()
-            .merge_and_save(&stamp, parsed.packages, pins)?;
+        let added = self.apply_update(sub, &stamp, parsed.packages, pins)?;
         crate::log!(
             "apkgdb: {}/{} now at version {stamp} ({added} new packages)",
             self.name(),
@@ -738,6 +809,26 @@ impl Db {
         );
         self.ldso_changed(sub);
         Ok(true)
+    }
+
+    /// Merge `records` and `pins` into `sub`'s index as version `stamp`
+    /// (with its `update_lock` held). The new index is made aside: lookups
+    /// go on with the current one meanwhile, and see the new one once this
+    /// returns.
+    fn apply_update(
+        &self,
+        sub: &SubDb,
+        stamp: &str,
+        records: Vec<apdb::PackageRecord>,
+        pins: PinUpdate,
+    ) -> Result<usize> {
+        let current = sub.store.load();
+        let (res, new) = current.merged(stamp, records, pins);
+        drop(current);
+        if let Some(new) = new {
+            self.publish_store(sub, new);
+        }
+        res
     }
 
     /// What `sub`'s ld.so.cache is built from changed: drop it (it is
@@ -754,7 +845,7 @@ impl Db {
         // the primary database's cache includes these platforms' libraries
         let primary = self.shared.cfg.archos;
         if sub.archos != primary && self.shared.cfg.ldso_extra.contains(&sub.archos) {
-            let p = self.shared.subs.read_or_recover().get(&primary).cloned();
+            let p = self.shared.subs.read().get(&primary).cloned();
             if let Some(p) = p {
                 self.ldso_changed(&p);
             }
@@ -765,7 +856,7 @@ impl Db {
         // the other platforms' libraries, from the databases loaded (a
         // database loaded later rebuilds this)
         let extra: Vec<Arc<SubDb>> = if sub.archos == self.shared.cfg.archos {
-            let subs = self.shared.subs.read_or_recover();
+            let subs = self.shared.subs.read();
             self.shared
                 .cfg
                 .ldso_extra
@@ -776,12 +867,12 @@ impl Db {
         } else {
             Vec::new()
         };
-        let store = sub.store.read_or_recover();
-        let extra_stores: Vec<_> = extra.iter().map(|s| s.store.read_or_recover()).collect();
-        let unsigned = self.shared.unsigned.read_or_recover();
+        let store = sub.store.load();
+        let extra_stores: Vec<_> = extra.iter().map(|s| s.store.load()).collect();
+        let unsigned = self.shared.unsigned.load();
         let unsigned_entries = std::iter::once(sub.archos)
             .chain(extra.iter().map(|s| s.archos))
-            .filter_map(|ao| unsigned.by_archos.get(&ao))
+            .filter_map(|ao| unsigned.get(&ao))
             .flat_map(|m| m.values().flat_map(|img| &img.ldso));
         let uniq = newest_libs(
             store.ldso_entries(),
@@ -868,8 +959,8 @@ impl Db {
     /// the latest matching version.
     fn lookup_unsigned(&self, ao: ArchOs, name: &str) -> Option<Lookup> {
         self.scan_unsigned();
-        let st = self.shared.unsigned.read_or_recover();
-        let pkgs = st.by_archos.get(&ao)?;
+        let st = self.shared.unsigned.read();
+        let pkgs = st.get(&ao)?;
         if let Some(img) = pkgs.get(name) {
             let p = img.pkg.clone();
             drop(st);
@@ -890,9 +981,8 @@ impl Db {
     /// for the primary platform.
     pub fn list_unsigned(&self) -> Vec<String> {
         self.scan_unsigned();
-        let st = self.shared.unsigned.read_or_recover();
+        let st = self.shared.unsigned.read();
         let mut v: Vec<String> = st
-            .by_archos
             .get(&self.shared.cfg.archos)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
@@ -955,24 +1045,25 @@ impl Db {
         }
         // the images already known, and those known to be unreadable
         let (mut found, unchanged) = {
-            let st = self.shared.unsigned.read_or_recover();
+            let st = self.shared.unsigned.load();
+            let bad = self.shared.unsigned_bad.lock_or_recover();
             let mut found = UnsignedMap::new();
             let mut rest = Vec::new();
             for f in files {
                 let (ao, full, _, _, key) = &f;
-                match st.by_archos.get(ao).and_then(|m| m.get(full)) {
+                match st.get(ao).and_then(|m| m.get(full)) {
                     Some(img) if img.key == *key => {
                         found
                             .entry(*ao)
                             .or_default()
                             .insert(full.clone(), img.clone());
                     }
-                    _ if st.bad.contains(key) => {}
+                    _ if bad.contains(key) => {}
                     _ => rest.push(f),
                 }
             }
             let kept: usize = found.values().map(BTreeMap::len).sum();
-            let before: usize = st.by_archos.values().map(BTreeMap::len).sum();
+            let before: usize = st.values().map(BTreeMap::len).sum();
             files = rest;
             (found, kept == before)
         };
@@ -1004,12 +1095,9 @@ impl Db {
                 .insert(full, Arc::new(UnsignedImage { key, pkg, ldso }));
             changed = true;
         }
-        {
-            let mut st = self.shared.unsigned.write_or_recover();
-            st.bad.extend(bad);
-            if changed {
-                st.by_archos = found;
-            }
+        self.shared.unsigned_bad.lock_or_recover().extend(bad);
+        if changed {
+            self.shared.unsigned.replace(Arc::new(found));
         }
         if changed {
             // the merged ld.so.cache includes the unsigned libraries
@@ -1023,15 +1111,15 @@ impl Db {
         if !name.contains('.') {
             return Err(Error::NotFound);
         }
-        let store = sub.store.read_or_recover();
+        let store = sub.store.read();
         if let Some(p) = store.get(name) {
             return Ok(Lookup::PackageRoot(
                 self.instantiate(&store, p, sub.archos, None)?,
             ));
         }
-        // the channel only matters with pins (and is behind a lock)
+        // the channel only matters with pins
         let p = if store.has_pins() {
-            let channel = self.shared.channel.read_or_recover();
+            let channel = self.shared.channel.read();
             resolve(&store, &channel, name, true)
         } else {
             resolve(&store, LATEST_CHANNEL, name, true)
@@ -1055,11 +1143,11 @@ impl Db {
     /// path come first, then by name.
     pub fn provided(&self, archos: ArchOs, path: &str) -> Result<Vec<crate::Provided>> {
         let sub = self.sub(archos)?;
-        let store = sub.store.read_or_recover();
+        let store = sub.store.load();
         let Some(t) = store.provides() else {
             return Ok(Vec::new());
         };
-        let channel = self.shared.channel.read_or_recover();
+        let channel = self.shared.channel.load();
         let mut current = Current::new(&store, &channel);
         Ok(match t.find(path) {
             Some(i) => choose(&mut current, path, &t.entries(i)),
@@ -1086,11 +1174,11 @@ impl Db {
     ) -> Result<Vec<crate::Provided>> {
         use crate::provides::{S_IFDIR, past_dir};
         let sub = self.sub(archos)?;
-        let store = sub.store.read_or_recover();
+        let store = sub.store.load();
         let Some(t) = store.provides() else {
             return Ok(Vec::new());
         };
-        let channel = self.shared.channel.read_or_recover();
+        let channel = self.shared.channel.load();
         // the same packages provide many of the paths of a page
         let mut current = Current::new(&store, &channel);
         let mut i = t.lower_bound(prefix);
@@ -1157,9 +1245,8 @@ impl Db {
         // latest of several
         let unsigned: Vec<(String, u64)> = {
             self.scan_unsigned();
-            let st = self.shared.unsigned.read_or_recover();
-            st.by_archos
-                .get(&archos)
+            let st = self.shared.unsigned.read();
+            st.get(&archos)
                 .map(|m| {
                     m.iter()
                         .map(|(n, img)| (n.clone(), img.pkg.size()))
@@ -1190,8 +1277,8 @@ impl Db {
             .collect();
         let has_unsigned = !out.is_empty();
 
-        let store = sub.store.read_or_recover();
-        let channel = self.shared.channel.read_or_recover();
+        let store = sub.store.load();
+        let channel = self.shared.channel.load();
         // Names starting with `prefix` all have keys starting with the key
         // of `prefix` cut before its last run of digits (`foo.1` also
         // matches `foo.12`, whose key differs from the 2nd byte of the
@@ -1299,7 +1386,17 @@ impl Db {
         archos: ArchOs,
         at: Option<u64>,
     ) -> Result<Arc<Package>> {
-        if let Some(pkg) = self.live(&p.hash) {
+        // the slot recorded in the index, without a shared lock: the usual
+        // case (a package looked up before)
+        if let Some(pkg) = store
+            .hint(p)
+            .and_then(|i| self.shared.inodes.slot(i))
+            .and_then(Slot::package)
+        {
+            return Ok(pkg);
+        }
+        if let Some((pkg, i)) = self.live(&p.hash) {
+            store.set_hint(p, i);
             return Ok(pkg);
         }
         let c = &self.shared.cfg;
@@ -1318,51 +1415,80 @@ impl Db {
             meta,
             archos,
         ));
-        Ok(self.register(pkg, at))
+        let (pkg, i) = self.register_slot(pkg, at);
+        store.set_hint(p, i);
+        Ok(pkg)
     }
 
-    /// The instance of the package of `hash`, if there is one.
-    fn live(&self, hash: &[u8; 32]) -> Option<Arc<Package>> {
-        self.shared
-            .inodes
-            .read_or_recover()
-            .by_hash(hash)?
-            .pkg
-            .upgrade()
+    /// The instance of the package of `hash` if there is one, with its
+    /// slot number.
+    fn live(&self, hash: &[u8; 32]) -> Option<(Arc<Package>, u32)> {
+        let inodes = &self.shared.inodes;
+        let i = *inodes.write.lock_or_recover().by_hash.get(hash)?;
+        Some((inodes.slot(i)?.package()?, i))
     }
 
     /// Make `pkg` the instance for its hash, unless there is one already
     /// (which is returned then). A package seen before gets its inodes
     /// back, else new ones (at `at`, or the next free ones).
     fn register(&self, pkg: Arc<Package>, at: Option<u64>) -> Arc<Package> {
-        let mut inodes = self.shared.inodes.write_or_recover();
+        self.register_slot(pkg, at).0
+    }
+
+    /// [`Db::register`], also returning the package's slot number.
+    fn register_slot(&self, pkg: Arc<Package>, at: Option<u64>) -> (Arc<Package>, u32) {
+        let inodes = &self.shared.inodes;
+        let mut w = inodes.write.lock_or_recover();
         let since = now_secs();
-        if let Some(slot) = inodes.by_hash_mut(pkg.hash()) {
-            if let Some(p) = slot.pkg.upgrade() {
-                return p;
+        if let Some(&i) = w.by_hash.get(pkg.hash())
+            && let Some(slot) = inodes.slot(i)
+        {
+            let mut live = slot.live.write_or_recover();
+            if let Some(p) = live.pkg.upgrade() {
+                return (p, i);
             }
             // made again after it was dropped: same inodes
             pkg.set_start_ino(slot.start);
-            slot.pkg = Arc::downgrade(&pkg);
-            slot.keep = Some(pkg.clone());
-            slot.since = since;
-            return pkg;
+            live.pkg = Arc::downgrade(&pkg);
+            live.keep = Some(pkg.clone());
+            live.since = since;
+            return (pkg, i);
         }
         // allocate inodes: one for the symlink, then the image's inodes
-        let start = at.unwrap_or(inodes.next);
+        let start = at.unwrap_or(inodes.next.load(Ordering::Relaxed));
         pkg.set_start_ino(start);
-        inodes.insert(Slot {
-            start,
-            hash: *pkg.hash(),
-            archos: pkg.archos(),
-            count: pkg.inode_count(),
-            pkg: Arc::downgrade(&pkg),
-            keep: Some(pkg.clone()),
-            since,
-        });
-        drop(inodes);
+        let i = inodes.insert(
+            &mut w,
+            Slot {
+                start,
+                hash: *pkg.hash(),
+                archos: pkg.archos(),
+                count: pkg.inode_count(),
+                live: RwLock::new(Live {
+                    pkg: Arc::downgrade(&pkg),
+                    keep: Some(pkg.clone()),
+                    since,
+                }),
+            },
+        );
+        drop(w);
         crate::log!("apkgdb: spawned package {} (inode {start})", pkg.name());
-        pkg
+        (pkg, i)
+    }
+
+    /// Make `store` the index of `sub`, with the slots of the packages it
+    /// shares with the current one recorded (see [`Store::hint`]). A slot
+    /// added meanwhile is found the slow way, then recorded.
+    fn publish_store(&self, sub: &SubDb, store: Store) {
+        {
+            let w = self.shared.inodes.write.lock_or_recover();
+            for (hash, &i) in &w.by_hash {
+                if let Some(p) = store.get_by_hash(hash) {
+                    store.set_hint(p, i);
+                }
+            }
+        }
+        sub.store.replace(Arc::new(store));
     }
 
     /// Make again the package of the slot at `start`, dropped while idle:
@@ -1370,7 +1496,7 @@ impl Db {
     fn revive(&self, start: u64, hash: [u8; 32], archos: ArchOs) -> Result<Arc<Package>> {
         let sub = self.sub(archos)?;
         {
-            let store = sub.store.read_or_recover();
+            let store = sub.store.read();
             if let Some(p) = store.get_by_hash(&hash) {
                 return self.instantiate(&store, p, archos, Some(start));
             }
@@ -1379,8 +1505,7 @@ impl Db {
         let p = self
             .shared
             .unsigned
-            .read_or_recover()
-            .by_archos
+            .read()
             .get(&archos)
             .and_then(|m| m.values().find(|img| img.key == hash))
             .map(|img| img.pkg.clone())
@@ -1392,10 +1517,9 @@ impl Db {
     fn instances(&self) -> Vec<Arc<Package>> {
         self.shared
             .inodes
-            .read_or_recover()
             .slots
             .iter()
-            .filter_map(|s| s.pkg.upgrade())
+            .filter_map(Slot::package)
             .collect()
     }
 
@@ -1442,17 +1566,19 @@ impl Db {
         let cutoff = std::time::SystemTime::now()
             .checked_sub(max_idle)
             .unwrap_or(std::time::UNIX_EPOCH);
-        let kept: Vec<(Arc<Package>, u64)> = self
+        let kept: Vec<(Arc<Package>, u64, &Slot)> = self
             .shared
             .inodes
-            .read_or_recover()
             .slots
             .iter()
-            .filter_map(|s| Some((s.keep.clone()?, s.since)))
+            .filter_map(|s| {
+                let live = s.live.read_or_recover();
+                Some((live.keep.clone()?, live.since, s))
+            })
             .collect();
         let mut unloaded = 0;
         let mut release = Vec::new();
-        for (p, since) in kept {
+        for (p, since, slot) in kept {
             if p.unload_if_idle(cutoff) {
                 unloaded += 1;
             }
@@ -1468,18 +1594,15 @@ impl Db {
                     // `clean_cache` once this is gone) when it was used
                     touch_if_older(p.local_path(), t);
                 }
-                release.push(p);
+                release.push((p, slot));
             }
         }
-        if !release.is_empty() {
-            let mut inodes = self.shared.inodes.write_or_recover();
-            for p in release {
-                if let Some(s) = inodes.by_hash_mut(p.hash())
-                    && s.keep.as_ref().is_some_and(|k| Arc::ptr_eq(k, &p))
-                {
-                    // gone once nothing else holds it
-                    s.keep = None;
-                }
+        for (p, slot) in release {
+            let mut live = slot.live.write_or_recover();
+            if live.keep.as_ref().is_some_and(|k| Arc::ptr_eq(k, &p)) {
+                // gone once nothing else holds it (`p` still does here:
+                // not dropped with the lock held)
+                live.keep = None;
             }
         }
         unloaded
@@ -1492,13 +1615,12 @@ impl Db {
             return self
                 .shared
                 .unsigned
-                .read_or_recover()
-                .by_archos
+                .read()
                 .get(&p.archos())
                 .is_some_and(|m| m.values().any(|img| img.key == *p.hash()));
         }
-        let sub = self.shared.subs.read_or_recover().get(&p.archos()).cloned();
-        sub.is_some_and(|s| s.store.read_or_recover().get_by_hash(p.hash()).is_some())
+        let sub = self.shared.subs.read().get(&p.archos()).cloned();
+        sub.is_some_and(|s| s.store.read().get_by_hash(p.hash()).is_some())
     }
 
     /// Evict the least recently used cached packages until the cache meets
@@ -1589,19 +1711,12 @@ impl Db {
     /// live mount and keep every inode number the kernel already knows.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn inode_state(&self) -> InodeState {
-        let inodes = self.shared.inodes.read_or_recover();
-        let packages = inodes
-            .by_ino
-            .values()
-            .map(|&i| {
-                let s = &inodes.slots[i];
-                (s.start, s.archos, s.hash)
-            })
+        let (slots, next) = self.shared.inodes.by_start();
+        let packages = slots
+            .into_values()
+            .map(|s| (s.start, s.archos, s.hash))
             .collect();
-        InodeState {
-            next: inodes.next,
-            packages,
-        }
+        InodeState { next, packages }
     }
 
     /// Re-create the packages of `state` at their recorded inode numbers.
@@ -1611,11 +1726,11 @@ impl Db {
     /// first use.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn restore_inodes(&self, state: &InodeState) -> Result<()> {
-        {
-            let mut inodes = self.shared.inodes.write_or_recover();
-            inodes.next = inodes.next.max(state.next);
-        }
-        for &(start, ao, hash) in &state.packages {
+        self.reserve_inodes(state.next);
+        // by start inode: the slots are added in order, as when allocated
+        let mut packages = state.packages.clone();
+        packages.sort_by_key(|&(start, _, _)| start);
+        for (start, ao, hash) in packages {
             let sub = match self.sub(ao) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1623,20 +1738,27 @@ impl Db {
                     continue;
                 }
             };
-            let store = sub.store.read_or_recover();
+            let store = sub.store.read();
             match store.get_by_hash(&hash) {
                 Some(p) => {
-                    let mut inodes = self.shared.inodes.write_or_recover();
-                    if inodes.by_hash(&hash).is_none() {
-                        inodes.insert(Slot {
-                            start,
-                            hash,
-                            archos: ao,
-                            count: p.inodes,
-                            pkg: Weak::new(),
-                            keep: None,
-                            since: 0,
-                        });
+                    let inodes = &self.shared.inodes;
+                    let mut w = inodes.write.lock_or_recover();
+                    if !w.by_hash.contains_key(&hash) {
+                        let i = inodes.insert(
+                            &mut w,
+                            Slot {
+                                start,
+                                hash,
+                                archos: ao,
+                                count: p.inodes,
+                                live: RwLock::new(Live {
+                                    pkg: Weak::new(),
+                                    keep: None,
+                                    since: 0,
+                                }),
+                            },
+                        );
+                        store.set_hint(p, i);
                     }
                 }
                 None => {
@@ -1645,8 +1767,7 @@ impl Db {
                     let p = self
                         .shared
                         .unsigned
-                        .read_or_recover()
-                        .by_archos
+                        .read()
                         .get(&ao)
                         .and_then(|m| m.values().find(|img| img.key == hash))
                         .map(|img| img.pkg.clone());
@@ -1669,8 +1790,9 @@ impl Db {
     /// references cannot alias new packages.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn reserve_inodes(&self, base: u64) {
-        let mut inodes = self.shared.inodes.write_or_recover();
-        inodes.next = inodes.next.max(base);
+        let inodes = &self.shared.inodes;
+        let _w = inodes.write.lock_or_recover();
+        inodes.next.fetch_max(base, Ordering::Relaxed);
     }
 
     /// Inode number for a lookup result.
@@ -1691,19 +1813,15 @@ impl Db {
             LDSO_INO => return Ok(Node::LdsoCache),
             _ => {}
         }
-        let inodes = self.shared.inodes.read_or_recover();
-        let slot = inodes.owner(ino).ok_or(Error::NotFound)?;
+        // no shared lock: the slot's own, if the package is there
+        let slot = self.shared.inodes.owner(ino).ok_or(Error::NotFound)?;
         let (start, local) = (slot.start, ino - slot.start);
         if local > u64::from(slot.count) {
             return Err(Error::NotFound);
         }
-        let pkg = match slot.pkg.upgrade() {
+        let pkg = match slot.package() {
             Some(p) => p,
-            None => {
-                let (hash, archos) = (slot.hash, slot.archos);
-                drop(inodes);
-                self.revive(start, hash, archos)?
-            }
+            None => self.revive(start, slot.hash, slot.archos)?,
         };
         Ok(if local == 0 {
             Node::PackageLink(pkg)
@@ -1727,7 +1845,7 @@ impl Db {
     /// Total number of inodes handed out so far (for statfs).
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn inodes_allocated(&self) -> u64 {
-        self.shared.inodes.read_or_recover().next
+        self.shared.inodes.next.load(Ordering::Relaxed)
     }
 }
 
@@ -1830,12 +1948,12 @@ impl SubDb {
 
     /// Version stamp, empty if never downloaded.
     pub fn version(&self) -> String {
-        self.store.read_or_recover().version.clone()
+        self.store.read().version.clone()
     }
 
     /// Number of packages.
     pub fn len(&self) -> usize {
-        self.store.read_or_recover().len()
+        self.store.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1845,20 +1963,20 @@ impl SubDb {
     /// When this database was last checked against the repository (see
     /// [`Db::last_checked`]).
     pub fn last_checked(&self) -> Option<SystemTime> {
-        self.store.read_or_recover().last_checked()
+        self.store.read().last_checked()
     }
 
     /// Every package record of this database (metadata included).
     #[doc(hidden)]
     pub fn records(&self) -> Result<Vec<crate::apdb::PackageRecord>> {
-        self.store.read_or_recover().records()
+        self.store.load().records()
     }
 
     /// Every pin of this database, all channels.
     #[doc(hidden)]
     pub fn all_pins(&self) -> Vec<crate::apdb::Pin> {
         self.store
-            .read_or_recover()
+            .read()
             .pins()
             .map(|(c, p, v)| crate::apdb::Pin {
                 channel: c.into(),
@@ -1871,7 +1989,7 @@ impl SubDb {
     /// Pins of `channel` as (prefix, version).
     pub fn pins(&self, channel: &str) -> Vec<(String, String)> {
         self.store
-            .read_or_recover()
+            .read()
             .pins()
             .filter(|(c, _, _)| *c == channel)
             .map(|(_, p, v)| (p.to_string(), v.to_string()))
@@ -1880,12 +1998,7 @@ impl SubDb {
 
     /// All package names in natural order.
     pub fn list(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .store
-            .read_or_recover()
-            .names()
-            .map(String::from)
-            .collect();
+        let mut v: Vec<String> = self.store.read().names().map(String::from).collect();
         crate::collate::natural_sort(&mut v);
         v
     }
@@ -2693,6 +2806,204 @@ mod tests {
         assert_eq!(db2.inodes_allocated(), allocated);
     }
 
+    /// Version `v` of the test package `app-misc.race.core`.
+    fn race_record(v: u32) -> crate::apdb::PackageRecord {
+        let name = format!("app-misc.race.core.1.{v}.linux.amd64");
+        let mut hash = [0xa5; 32];
+        hash[..4].copy_from_slice(&v.to_be_bytes());
+        crate::apdb::PackageRecord {
+            hash,
+            size: 100,
+            inodes: 3,
+            path: format!("x/{name}.apkg"),
+            meta: format!("{{\"full_name\":\"{name}\"}}").into_bytes(),
+            name,
+            header: vec![1],
+            sig: vec![2],
+        }
+    }
+
+    /// Apply version `v` of `app-misc.race.core` to the primary database,
+    /// as a database update does.
+    fn race_update(db: &Db, v: u32) {
+        let sub = db.primary();
+        let _g = sub.update_lock.lock_or_recover();
+        let added = db
+            .apply_update(
+                &sub,
+                &format!("2026010200{v:04}"),
+                vec![race_record(v)],
+                PinUpdate::Merge(Vec::new()),
+            )
+            .unwrap();
+        assert_eq!(added, 1);
+    }
+
+    /// The package `name` resolves to, checked against what `node` says of
+    /// its inodes; its start inode.
+    fn checked_find(db: &Db, name: &str) -> (Arc<Package>, u64) {
+        let p = db.find(name).unwrap();
+        let start = p.start_ino();
+        match db.node(start + 1).unwrap() {
+            Node::InPackage(q, 1) => assert_eq!(q.name(), p.name()),
+            n => panic!("{n:?}"),
+        }
+        match db.node(start).unwrap() {
+            Node::PackageLink(q) => assert_eq!(q.start_ino(), start),
+            n => panic!("{n:?}"),
+        }
+        (p, start)
+    }
+
+    #[test]
+    fn lookups_race_updates_and_releases() {
+        use std::sync::atomic::AtomicBool;
+        const UPDATES: u32 = 40;
+        let db = sample_db("race");
+        let names = db.list();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    // inode numbers never change, the newest version
+                    // never goes back
+                    let mut seen: HashMap<String, u64> = HashMap::new();
+                    let mut newest = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        for n in &names {
+                            let (p, start) = checked_find(&db, n);
+                            assert_eq!(*seen.entry(p.name().into()).or_insert(start), start);
+                        }
+                        if let Ok(p) = db.find("app-misc.race.core") {
+                            let v: u32 = p.name().split('.').nth(4).unwrap().parse().unwrap();
+                            assert!(v >= newest, "{v} after {newest}");
+                            newest = v;
+                            let (p, start) = checked_find(&db, p.name());
+                            assert_eq!(*seen.entry(p.name().into()).or_insert(start), start);
+                        }
+                    }
+                });
+            }
+            // packages released (and made again) all along
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    db.unload_idle(Duration::ZERO);
+                    std::thread::yield_now();
+                }
+            });
+            for v in 1..=UPDATES {
+                race_update(&db, v);
+                // seen by any lookup from now on, from any thread
+                let want = format!("app-misc.race.core.1.{v}.linux.amd64");
+                assert_eq!(db.find("app-misc.race.core").unwrap().name(), want);
+                let other = s.spawn(|| db.find("app-misc.race.core").unwrap().name().to_string());
+                assert_eq!(other.join().unwrap(), want);
+                checked_find(&db, &want);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        // every package keeps its range, one each
+        let state = db.inode_state();
+        assert_eq!(state.packages.len(), names.len() + UPDATES as usize);
+        for &(start, _, hash) in &state.packages {
+            match db.node(start).unwrap() {
+                Node::PackageLink(p) => assert_eq!(*p.hash(), hash),
+                n => panic!("{n:?}"),
+            }
+        }
+        // older versions stay reachable by full name
+        checked_find(&db, "app-misc.race.core.1.1.linux.amd64");
+    }
+
+    #[test]
+    fn concurrent_first_lookups_share_one_instance() {
+        let db = sample_db("first");
+        for v in 1..=50 {
+            race_update(&db, v);
+        }
+        let names = db.list();
+        for round in 0..3 {
+            // (released between rounds: made again, same inodes)
+            let found: Vec<Vec<(Arc<Package>, u64)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8)
+                    .map(|k| {
+                        let (db, names) = (&db, &names);
+                        s.spawn(move || {
+                            // each thread in its own order
+                            let mut order: Vec<&String> = names.iter().collect();
+                            order.rotate_left(k * 7 % names.len());
+                            let mut got: Vec<_> =
+                                order.iter().map(|n| checked_find(db, n)).collect();
+                            got.sort_by(|a, b| a.0.name().cmp(b.0.name()));
+                            got
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for f in &found[1..] {
+                for (a, b) in f.iter().zip(&found[0]) {
+                    assert!(Arc::ptr_eq(&a.0, &b.0), "round {round}: {}", a.0.name());
+                    assert_eq!(a.1, b.1);
+                }
+            }
+            let starts: std::collections::BTreeSet<u64> = found[0].iter().map(|f| f.1).collect();
+            assert_eq!(starts.len(), names.len(), "one range per package");
+            drop(found);
+            db.unload_idle(Duration::ZERO);
+            assert!(db.instances().is_empty());
+        }
+    }
+
+    #[test]
+    fn restored_ranges_below_allocated_ones_are_found() {
+        let db = sample_db("order");
+        let names = db.list();
+        let mut want = Vec::new();
+        for n in &names {
+            want.push((n.clone(), db.find(n).unwrap().start_ino()));
+        }
+        let mut state = db.inode_state();
+        // given in any order
+        state.packages.reverse();
+        let db2 = sample_db("order2");
+        // a package allocated first, above every restored range
+        db2.reserve_inodes(state.next + 100);
+        let (_, late) = checked_find(&db2, &names[0]);
+        assert_eq!(late, state.next + 100);
+        db2.restore_inodes(&state).unwrap();
+        assert!(db2.shared.inodes.has_extra.load(Ordering::Relaxed));
+        // the restored ranges and the one allocated before
+        for &(start, _, hash) in &state.packages {
+            if hash == *db.find(&names[0]).unwrap().hash() {
+                // the same package as the one allocated before: it keeps
+                // the range it has
+                assert!(db2.node(start).is_err());
+                continue;
+            }
+            match db2.node(start + 1).unwrap() {
+                Node::InPackage(p, 1) => {
+                    assert_eq!(*p.hash(), hash);
+                    assert_eq!(p.start_ino(), start);
+                }
+                n => panic!("{n:?}"),
+            }
+        }
+        assert!(matches!(db2.node(late).unwrap(), Node::PackageLink(_)));
+        // between the restored ranges and the late one: nothing
+        assert!(db2.node(state.next + 50).is_err());
+        // new ones come after everything
+        race_update(&db2, 1);
+        let (_, s) = checked_find(&db2, "app-misc.race.core");
+        assert!(s > late);
+        // and all of it is saved again, by start inode
+        let again = db2.inode_state();
+        let starts: Vec<u64> = again.packages.iter().map(|p| p.0).collect();
+        assert!(starts.is_sorted());
+        assert_eq!(starts.len(), names.len() + 1);
+        assert_eq!(again.next, db2.inodes_allocated());
+    }
+
     /// `list_packages` as it was written first: every package from
     /// `after` on, checked one by one.
     fn list_packages_reference(
@@ -2704,7 +3015,7 @@ mod tests {
     ) -> Vec<(String, bool)> {
         use crate::collate::collated_version;
         let sub = db.primary();
-        let store = sub.store.read_or_recover();
+        let store = sub.store.read();
         let channel = db.channel();
         let after_key = collated_version(after);
         let mut out = Vec::new();

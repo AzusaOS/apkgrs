@@ -112,34 +112,32 @@ fn unversioned(full: &str) -> &str {
 /// Thread counts of the concurrent sections.
 const THREADS: [usize; 5] = [1, 2, 4, 8, 16];
 
-/// Run `pass(k, threads)` (thread `k`'s share of one pass over `items`)
-/// 30 times on each of `threads` threads, for each thread count; report the
-/// wall time per item.
-fn scale<T>(what: &str, items: &[T], pass: impl Fn(usize, usize) + Sync) {
+/// Run `pass(k, threads)` (thread `k`'s share of the work, returning how
+/// many operations it did) 30 times on each of `threads` threads, for each
+/// thread count; report the wall time per operation.
+fn scale(what: &str, pass: impl Fn(usize, usize) -> usize + Sync) {
     const PASSES: usize = 30;
     for threads in THREADS {
-        let mut d = Duration::MAX;
+        let (mut d, mut ops) = (Duration::MAX, 0);
         for _ in 0..REPS {
             let t = Instant::now();
-            std::thread::scope(|s| {
-                for k in 0..threads {
-                    let pass = &pass;
-                    s.spawn(move || {
-                        for _ in 0..PASSES {
-                            pass(k, threads);
-                        }
-                    });
-                }
+            ops = std::thread::scope(|s| {
+                let done: Vec<_> = (0..threads)
+                    .map(|k| {
+                        let pass = &pass;
+                        s.spawn(move || (0..PASSES).map(|_| pass(k, threads)).sum::<usize>())
+                    })
+                    .collect();
+                done.into_iter().map(|h| h.join().unwrap()).sum()
             });
             d = d.min(t.elapsed());
         }
-        let ops = items.len() * PASSES;
         println!(
             "{:<44} {:>8} ops {:>10.3} ms {:>10.1} ns/op (wall)",
             format!("{what}, {threads} threads (warm)"),
             ops,
             d.as_secs_f64() * 1e3,
-            d.as_nanos() as f64 / ops as f64
+            d.as_nanos() as f64 / ops.max(1) as f64
         );
     }
 }
@@ -164,19 +162,43 @@ fn inode_sample(db: &Db, names: &[String]) -> Vec<u64> {
 /// work split between threads.
 fn scale_all(db: &Db, full: &[String], bases: &[String], misses: &[String]) {
     let inos = inode_sample(db, full);
-    let lookups = |items: &[String], k: usize, threads: usize| {
-        for n in items.iter().skip(k).step_by(threads) {
+    // (the first 20000) inodes of the largest package, which every thread
+    // resolves
+    let hot: Vec<u64> = full
+        .iter()
+        .filter_map(|n| db.find(n).ok())
+        .max_by_key(|p| p.inode_count())
+        .map(|p| {
+            let n = u64::from(p.inode_count()).min(20_000);
+            (p.start_ino()..=p.start_ino() + n).collect()
+        })
+        .unwrap_or_default();
+    // thread `k` of `t` takes the `k`th of `t` consecutive runs of `items`
+    fn share<T>(items: &[T], k: usize, t: usize) -> &[T] {
+        items
+            .chunks(items.len().div_ceil(t).max(1))
+            .nth(k)
+            .unwrap_or(&[])
+    }
+    let lookups = |items: &[String], k: usize, t: usize| {
+        let items = share(items, k, t);
+        for n in items {
             let _ = db.lookup(n);
         }
+        items.len()
     };
-    scale("exact", full, |k, t| lookups(full, k, t));
-    scale("partial", bases, |k, t| lookups(bases, k, t));
-    scale("misses", misses, |k, t| lookups(misses, k, t));
-    scale("node()", &inos, |k, t| {
-        for &i in inos.iter().skip(k).step_by(t) {
+    let nodes = |inos: &[u64]| {
+        for &i in inos {
             let _ = db.inode_owner(i);
         }
-    });
+        inos.len()
+    };
+    scale("exact", |k, t| lookups(full, k, t));
+    scale("partial", |k, t| lookups(bases, k, t));
+    scale("misses", |k, t| lookups(misses, k, t));
+    scale("node()", |k, t| nodes(share(&inos, k, t)));
+    // every thread on the same package (inherent sharing: its counts)
+    scale("node(), all threads in one package", |_, _| nodes(&hot));
 }
 
 /// Print what lookups and queries answer.
