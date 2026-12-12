@@ -782,9 +782,12 @@ impl Server {
             // then the requests of the same uid queued meanwhile
             let mut next = self.pool.lock_or_recover().finish(h.uid);
             while let Some(req) = next {
-                // parsed before it was queued
-                if let Some(qh) = InHeader::parse(&req) {
-                    self.answer(&qh, &req);
+                // parsed before it was queued, so never `None`
+                match InHeader::parse(&req) {
+                    Some(qh) => self.answer(&qh, &req),
+                    None => {
+                        self.inflight.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
                 next = self.pool.lock_or_recover().finish(h.uid);
             }
