@@ -40,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Requests that must wait for the network (package data or hash tables
+  not yet cached, another platform's database) no longer hold back
+  requests answered from the cache, those of the same user included:
+  every request is first tried on local data only, and one that needs the
+  network is handed to its own share of the FUSE workers (at most half of
+  them, one uid at most 3/4 of that). With 80 reads of one user stuck on
+  an unresponsive repository, that user's cached stats and reads went from
+  stalling up to 130 s to answering within about 1 ms.
 - Hardened against damaged or forged input: the ioctl server never writes
   a reply larger than the caller's buffer, even under 8 bytes (`ERANGE`),
   and a local index whose head was rewritten (with a matching checksum) can
