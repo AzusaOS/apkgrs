@@ -68,6 +68,8 @@ mod http;
 mod json;
 mod jwt;
 mod ldcache;
+#[doc(hidden)]
+pub mod membudget;
 mod osarch;
 mod package;
 mod pkgfile;
