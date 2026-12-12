@@ -154,10 +154,14 @@ jobs:
           check probe-arm 'ELF 32-bit LSB executable, ARM, EABI5.*statically linked' 'ARM' '0x5000000, Version5 EABI'
       - name: Run the i386 probe natively
         run: timeout 10 "$RUNNER_TEMP/probe/probe-386" && echo "exit 0"
+      # qemu-user, not qemu-user-static: the latter is only a virtual
+      # package (for qemu-user-binfmt) on recent Ubuntu
       - name: Install qemu-user
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user-static
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
       - name: Run the ARM probe under qemu-arm
-        run: timeout 10 qemu-arm-static "$RUNNER_TEMP/probe/probe-arm" && echo "exit 0"
+        run: |
+          qemu-arm --version | head -1
+          timeout 10 qemu-arm "$RUNNER_TEMP/probe/probe-arm" && echo "exit 0"
 
   # Informational: many aarch64 CPUs can't run 32-bit ARM code at all, so
   # the answer may be no. The probe must still answer, without crashing
@@ -176,6 +180,11 @@ jobs:
         run: |
           uname -m
           grep -m1 -E '^(CPU architecture|Features)' /proc/cpuinfo || true
+          # a registered ARM emulator would make the answer yes without
+          # the CPU running 32-bit code
+          grep -ls '^interpreter.*qemu-arm' /proc/sys/fs/binfmt_misc/* \
+            && echo "an ARM binfmt_misc emulator is registered" \
+            || echo "no ARM binfmt_misc emulator registered"
           timeout 120 cargo run -q --features fuse --example probe -- "$RUNNER_TEMP/probe"
       - name: Run the ARM probe directly
         run: |
