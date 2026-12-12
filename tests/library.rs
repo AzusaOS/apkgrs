@@ -200,7 +200,8 @@ fn unsigned_images_are_served_offline_and_win() {
     );
     // listed like repository packages, the latest one current
     let names = |all| {
-        db.list_packages("test.", "", all, 100)
+        db.list_packages(db.archos(), "test.", "", all, 100)
+            .unwrap()
             .into_iter()
             .map(|p| (p.name, p.current, p.unsigned))
             .collect::<Vec<_>>()

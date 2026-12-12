@@ -14,8 +14,19 @@ document is for everything else.
 
 Open the mount (`/pkg/main`, or `~/pkg/main` for a daemon run as a normal
 user) read-only, and send the ioctl on that file descriptor. Any file or
-directory of the mount works the same way, and the answer is always about
-the mount's database (`main`) for the host platform.
+directory of the mount works the same way.
+
+Each query is about one database: the mount's (`main`) for one platform.
+The request names the platform (`linux.arm64`); without one, it is the
+daemon's host platform. A platform whose database the daemon hasn't loaded
+yet is loaded first, downloaded if needed, as a lookup of
+`/pkg/main/<name>.linux.arm64` would: the first query on it can take a
+moment, and fails with `ENXIO` when the repository has no such database.
+
+Besides its host platform, the repository has architecture-independent
+packages in `<os>.any` and `any.any` (`linux.any`, `any.any`). A client
+looking for something on this machine should ask the host platform first,
+then those two, as `apkg-ctl` does by default.
 
 ```c
 int fd = open("/pkg/main", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -42,6 +53,7 @@ apkg request reads and writes one buffer, so the number is
 | 1 | `APKG_IOC_PROVIDES`: providers of an exact path | path, e.g. `bin/python3` | (unused) |
 | 2 | `APKG_IOC_LIST`: provided paths starting with a prefix | prefix, e.g. `man/man1/a` | last path received |
 | 3 | `APKG_IOC_PACKAGES`: packages whose name starts with a prefix | prefix, e.g. `dev-lang.python` | last name received |
+| 4 | `APKG_IOC_DATABASES`: the loaded databases | (unused, empty) | last platform received |
 
 `size` is chosen by the caller, from 64 to 16383 bytes (the size field has
 14 bits). Bigger buffers mean fewer round trips for listings; 16376 is a
@@ -63,9 +75,12 @@ All integers are in the host's byte order. The buffer holds:
 | 4 | 4 | `u32` reserved, 0 |
 | 8 | | query, NUL-terminated |
 | | | resume key, NUL-terminated (empty: from the start) |
+| | | platform, NUL-terminated, e.g. `linux.arm64` (empty: the host's) |
 | | | zeros up to the buffer size |
 
-The query and the key are at most 4096 bytes each.
+The query and the key are at most 4096 bytes each. Missing strings after
+the query count as empty: a request with only the query asks the host's
+database, from the start. `APKG_IOC_DATABASES` ignores all three.
 
 Flags:
 
@@ -98,7 +113,7 @@ Each entry starts on an 8-byte boundary:
 | 16 | 2 | `u16` length of string 1 |
 | 18 | 2 | `u16` length of string 2 |
 | 20 | 2 | `u16` length of string 3 |
-| 22 | 2 | `u16 flags`: 1 `APKG_ENTRY_CURRENT`, 2 `APKG_ENTRY_UNSIGNED` |
+| 22 | 2 | `u16 flags`: 1 `APKG_ENTRY_CURRENT` (`APKG_ENTRY_PRIMARY` for databases), 2 `APKG_ENTRY_UNSIGNED` |
 | 24 | | string 1, NUL; string 2, NUL; string 3, NUL; padding |
 
 Lengths exclude the NUL. Use `len` to reach the next entry: later
@@ -149,6 +164,24 @@ answered with an older version that had it as a file, without
 
 Names come in version order (`1.9` before `1.10`).
 
+### Databases (`APKG_IOC_DATABASES`)
+
+The databases the daemon has loaded: the host platform's, and those of
+other platforms opened since by a lookup with a `.os.arch` suffix
+(`/pkg/main/sys-libs.zlib.libs.linux.arm64`). This is what the control
+socket's status page lists.
+
+| field | meaning |
+|-------|---------|
+| string 1 | platform, e.g. `linux.amd64` |
+| string 2 | database name, e.g. `main` |
+| string 3 | version stamp of the database (`YYYYMMDDhhmmss`); empty when none was downloaded yet |
+| `mode` | 0 |
+| `size` | number of packages (all versions) |
+| `APKG_ENTRY_PRIMARY` | the host platform's database, the one `/pkg/main/<name>` serves |
+
+Entries are sorted by platform.
+
 ### Listings
 
 A listing returns what fits in the buffer. While the reply has
@@ -164,7 +197,9 @@ The ioctl returns 0 on success, or -1 with `errno`:
 |-------|------|
 | `ENOENT` | `APKG_IOC_PROVIDES`: nothing provides the path (listings return 0 entries instead) |
 | `ERANGE` | the buffer is too small for even one entry |
-| `EINVAL` | malformed request: no NUL after the query, or a query or key over 4096 bytes |
+| `EINVAL` | malformed request: no NUL after the query, a query or key over 4096 bytes, or an unknown platform |
+| `ENXIO` | the repository has no database for the platform |
+| `EIO` | the platform's database could not be loaded (repository unreachable, damaged download) |
 | `ENOTTY` | unknown request: another type, number or direction (or an overlay, see above) |
 
 ## Serving the protocol
@@ -185,8 +220,8 @@ match apkg::provides::handle_ioctl(&db, cmd, &input, out_size) {
 ```
 
 `apkg::provides` also has the request encoder (`request`), the reply
-decoders (`parse_reply`, `parse_packages`) and the constants of this
-document.
+decoders (`parse_reply`, `parse_packages`, `parse_databases`) and the
+constants of this document.
 
 ## C
 
@@ -197,6 +232,7 @@ document.
 #define APKG_IOC_PROVIDES   1
 #define APKG_IOC_LIST       2
 #define APKG_IOC_PACKAGES   3
+#define APKG_IOC_DATABASES  4
 #define APKG_IOC(nr, size)  _IOC(_IOC_READ | _IOC_WRITE, 'a', (nr), (size))
 
 #define APKG_LIST_COLLAPSE  1u
@@ -204,11 +240,12 @@ document.
 #define APKG_REPLY_MORE     1u
 #define APKG_ENTRY_CURRENT  1u
 #define APKG_ENTRY_UNSIGNED 2u
+#define APKG_ENTRY_PRIMARY  1u
 
 struct apkg_request {
 	uint32_t flags;
 	uint32_t reserved;
-	char strings[];		/* query \0 resume key \0 */
+	char strings[];		/* query \0 resume key \0 platform \0 */
 };
 
 struct apkg_reply {
@@ -271,9 +308,10 @@ int which(const char *path)
 ```python
 import fcntl, os, struct
 
-def apkg_ioctl(nr, query, flags=0, after="", mount="/pkg/main", size=16376):
+def apkg_ioctl(nr, query, flags=0, after="", platform="", mount="/pkg/main", size=16376):
     """Send one request; returns (entries, more)."""
-    req = struct.pack("=II", flags, 0) + query.encode() + b"\0" + after.encode() + b"\0"
+    req = struct.pack("=II", flags, 0) + b"".join(
+        s.encode() + b"\0" for s in (query, after, platform))
     buf = bytearray(req.ljust(size, b"\0"))
     fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -331,6 +369,13 @@ dev-lang.python.core.2.7.16.linux.amd64	dev-lang.python.core	20019	older	signed
 |---------|---------|
 | `provides <path>`, `ls [-d] [<prefix>]` | path, package, octal mode, size, `current` or `older`, symlink target (when there is one) |
 | `packages [-a] [<prefix>]` | full name, name without version, size, `current` or `older`, `signed` or `unsigned` |
+| `databases` | platform, name, version, package count, `primary` or `other` |
+
+Without `-platform`, each query covers this machine's platform, then
+`<os>.any` and `any.any`: `provides` lists their providers in that order,
+`ls` takes each path from the first that has it, and `packages` lists them
+one after the other. Those two are skipped when they can't be loaded.
+`-platform linux.arm64` asks that database only.
 
 It exits with 0 when something was found, 1 when nothing was, and 2 on
 errors. `-base <dir>` and `-db <name>` select another mount than

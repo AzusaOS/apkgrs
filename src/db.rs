@@ -330,6 +330,31 @@ impl Db {
         v
     }
 
+    /// The loaded databases (the primary one, and those other platforms
+    /// opened since), sorted by platform name.
+    pub fn databases(&self) -> Vec<crate::provides::DatabaseInfo> {
+        let primary = self.shared.cfg.archos;
+        let subs: Vec<Arc<SubDb>> = self
+            .shared
+            .subs
+            .read_or_recover()
+            .values()
+            .cloned()
+            .collect();
+        let mut out: Vec<_> = subs
+            .iter()
+            .map(|s| crate::provides::DatabaseInfo {
+                name: self.name().to_string(),
+                archos: s.archos,
+                version: s.version(),
+                packages: s.store.read_or_recover().len() as u64,
+                primary: s.archos == primary,
+            })
+            .collect();
+        out.sort_by_cached_key(|d| d.archos.to_string());
+        out
+    }
+
     /// Version stamp of the primary database.
     pub fn version(&self) -> String {
         self.primary().version()
@@ -730,15 +755,16 @@ impl Db {
     // ---- provided paths ---------------------------------------------------
 
     /// The packages that provide `path` (e.g. `bin/python3`), best first,
-    /// from the primary database's index; empty when none does.
+    /// from the index of `archos`'s database (loaded, and downloaded if
+    /// needed, on first use); empty when none does.
     ///
     /// Packages are grouped by name without version
     /// (`dev-lang.python.core`). In each group, the version that name
     /// resolves to (pins included) is used when it has the path, else the
     /// newest version that does. Groups whose resolved version has the
     /// path come first, then by name.
-    pub fn provided(&self, path: &str) -> Result<Vec<crate::Provided>> {
-        let sub = self.primary();
+    pub fn provided(&self, archos: ArchOs, path: &str) -> Result<Vec<crate::Provided>> {
+        let sub = self.sub(archos)?;
         let store = sub.store.read_or_recover();
         let Some(t) = store.provides() else {
             return Ok(Vec::new());
@@ -749,8 +775,9 @@ impl Db {
         })
     }
 
-    /// Every provided path starting with `prefix`, in byte order, with its
-    /// best provider (see [`Db::provided`]); at most `limit` of them,
+    /// Every provided path starting with `prefix` in `archos`'s database,
+    /// in byte order, with its best provider (see [`Db::provided`]); at
+    /// most `limit` of them,
     /// starting after the path `after` (empty: from the start), to resume
     /// a listing.
     ///
@@ -759,16 +786,17 @@ impl Db {
     /// package): `man/` lists `man/man1/`, `man/man3/`, ...
     pub fn list_provided(
         &self,
+        archos: ArchOs,
         prefix: &str,
         after: &str,
         collapse: bool,
         limit: usize,
-    ) -> Vec<crate::Provided> {
+    ) -> Result<Vec<crate::Provided>> {
         use crate::provides::{S_IFDIR, past_dir};
-        let sub = self.primary();
+        let sub = self.sub(archos)?;
         let store = sub.store.read_or_recover();
         let Some(t) = store.provides() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut i = t.lower_bound(prefix);
         if !after.is_empty() {
@@ -803,22 +831,24 @@ impl Db {
             }
             i += 1;
         }
-        out
+        Ok(out)
     }
 
-    /// Packages of the primary database whose full name starts with
+    /// Packages of `archos`'s database whose full name starts with
     /// `prefix`, in version order, starting after the name `after` (empty:
     /// from the start), at most `limit` of them; unsigned images included.
     /// Unless `all`, only the current version of each package (see
     /// [`PackageInfo::current`](crate::provides::PackageInfo::current)).
     pub fn list_packages(
         &self,
+        archos: ArchOs,
         prefix: &str,
         after: &str,
         all: bool,
         limit: usize,
-    ) -> Vec<crate::provides::PackageInfo> {
+    ) -> Result<Vec<crate::provides::PackageInfo>> {
         use crate::provides::PackageInfo;
+        let sub = self.sub(archos)?;
         let channel = self.channel();
         let after_key = collated_version(after);
         let wanted = |name: &str| {
@@ -830,7 +860,7 @@ impl Db {
             self.scan_unsigned();
             let st = self.shared.unsigned.lock_or_recover();
             st.by_archos
-                .get(&self.shared.cfg.archos)
+                .get(&archos)
                 .map(|m| {
                     m.iter()
                         .map(|(n, img)| (n.clone(), img.pkg.size()))
@@ -857,7 +887,6 @@ impl Db {
             })
             .filter(|p| all || p.current)
             .collect();
-        let sub = self.primary();
         let store = sub.store.read_or_recover();
         let mut signed = 0;
         for p in store.packages_after(after) {
@@ -884,7 +913,7 @@ impl Db {
         }
         out.sort_by_cached_key(|p| collated_version(&p.name));
         out.truncate(limit);
-        out
+        Ok(out)
     }
 
     /// Order the providers of `path` (see [`Db::provided`]).
@@ -1448,6 +1477,12 @@ fn newest_libs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The platform the test databases are for.
+    const H: ArchOs = ArchOs {
+        os: Os::Linux,
+        arch: Arch::Amd64,
+    };
     use crate::osarch::{Arch, Os};
 
     /// A database whose index holds these packages, each providing
@@ -1459,9 +1494,15 @@ mod tests {
         use crate::apdb::{PackageRecord, Pin};
         let dir = std::env::temp_dir().join(format!("apkg-prov-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut cfg = Config::new("main", &dir);
-        cfg.offline = true;
-        cfg.archos = ArchOs::new(Os::Linux, Arch::Amd64);
+        /// A repository with nothing in it: every request is a 404.
+        struct Empty;
+        impl Fetcher for Empty {
+            fn get(&self, _url: &str, _range: Option<(u64, u64)>) -> Result<http::Response> {
+                Ok(http::Response::new(404, Vec::new()))
+            }
+        }
+        let mut cfg = Config::new("main", &dir).with_fetcher(Empty);
+        cfg.archos = H;
         cfg.channel = "stable".into();
         let recs = pkgs
             .iter()
@@ -1551,7 +1592,7 @@ mod tests {
     #[test]
     fn provided_follows_pins_and_falls_back() {
         let db = sample_db("pins");
-        let py = db.provided("bin/python3").unwrap();
+        let py = db.provided(H, "bin/python3").unwrap();
         assert_eq!(
             names(&py),
             [("bin/python3", "dev-lang.python.core.3.12.8.linux.amd64")]
@@ -1561,7 +1602,7 @@ mod tests {
             (0o100755, 100, true)
         );
         // only in 3.13: the newest version that has it
-        let p313 = db.provided("bin/python3.13").unwrap();
+        let p313 = db.provided(H, "bin/python3.13").unwrap();
         assert_eq!(
             names(&p313),
             [("bin/python3.13", "dev-lang.python.core.3.13.1.linux.amd64")]
@@ -1569,17 +1610,17 @@ mod tests {
         assert!(!p313[0].current);
         db.set_channel(LATEST_CHANNEL);
         assert_eq!(
-            db.provided("bin/python3").unwrap()[0].package,
+            db.provided(H, "bin/python3").unwrap()[0].package,
             "dev-lang.python.core.3.13.1.linux.amd64"
         );
-        assert!(db.provided("bin/nope").unwrap().is_empty());
-        assert!(db.provided("bin").unwrap().is_empty());
+        assert!(db.provided(H, "bin/nope").unwrap().is_empty());
+        assert!(db.provided(H, "bin").unwrap().is_empty());
     }
 
     #[test]
     fn provided_lists_every_package_once() {
         let db = sample_db("conflict");
-        let ls = db.provided("bin/ls").unwrap();
+        let ls = db.provided(H, "bin/ls").unwrap();
         assert_eq!(
             names(&ls),
             [
@@ -1595,37 +1636,94 @@ mod tests {
         let db = sample_db("list");
         let paths = |l: Vec<crate::Provided>| l.into_iter().map(|p| p.path).collect::<Vec<_>>();
         assert_eq!(
-            paths(db.list_provided("man/man1/", "", false, 100)),
+            paths(db.list_provided(H, "man/man1/", "", false, 100).unwrap()),
             ["man/man1/cat.1", "man/man1/ls.1"]
         );
         assert_eq!(
-            paths(db.list_provided("man/man1/c", "", false, 100)),
+            paths(db.list_provided(H, "man/man1/c", "", false, 100).unwrap()),
             ["man/man1/cat.1"]
         );
         assert_eq!(
-            paths(db.list_provided("man/", "", true, 100)),
+            paths(db.list_provided(H, "man/", "", true, 100).unwrap()),
             ["man/man1/", "man/man3/"]
         );
         assert_eq!(
-            paths(db.list_provided("man/", "man/man1/", true, 100)),
+            paths(db.list_provided(H, "man/", "man/man1/", true, 100).unwrap()),
             ["man/man3/"]
         );
-        assert_eq!(paths(db.list_provided("", "", true, 100)), ["bin/", "man/"]);
         assert_eq!(
-            paths(db.list_provided("bin/", "", false, 2)),
+            paths(db.list_provided(H, "", "", true, 100).unwrap()),
+            ["bin/", "man/"]
+        );
+        assert_eq!(
+            paths(db.list_provided(H, "bin/", "", false, 2).unwrap()),
             ["bin/ls", "bin/python3"]
         );
         assert_eq!(
-            paths(db.list_provided("bin/", "bin/python3", false, 100)),
+            paths(
+                db.list_provided(H, "bin/", "bin/python3", false, 100)
+                    .unwrap()
+            ),
             ["bin/python3.12", "bin/python3.13"]
         );
-        let l = db.list_provided("bin/python3", "", false, 100);
+        let l = db.list_provided(H, "bin/python3", "", false, 100).unwrap();
         assert_eq!(l[0].package, "dev-lang.python.core.3.12.8.linux.amd64");
-        let d = &db.list_provided("man", "", true, 100)[0];
+        let d = &db.list_provided(H, "man", "", true, 100).unwrap()[0];
         assert_eq!(
             (d.path.as_str(), d.package.as_str(), d.mode),
             ("man/", "", 0o040755)
         );
+    }
+
+    #[test]
+    fn queries_are_scoped_by_platform() {
+        use crate::provides::{IOC_LIST, IOC_PACKAGES, IOC_PROVIDES, parse_reply, request, serve};
+        let db = sample_db("platform");
+        let ask = |nr, query: &str, platform: &str| {
+            serve(
+                &db,
+                nr,
+                &request(0, query, "", platform, 4096).unwrap(),
+                4096,
+            )
+        };
+        // the host's platform, named or not
+        let named = ask(IOC_PROVIDES, "bin/ls", "linux.amd64").unwrap();
+        assert_eq!(named, ask(IOC_PROVIDES, "bin/ls", "").unwrap());
+        assert_eq!(parse_reply(&named).unwrap().0.len(), 2);
+        // not a platform
+        assert_eq!(ask(IOC_PROVIDES, "bin/ls", "linux.vax"), Err(22));
+        assert_eq!(ask(IOC_LIST, "", "amd64"), Err(22));
+        // a platform the repository has no database for: loading it fails
+        for nr in [IOC_PROVIDES, IOC_LIST, IOC_PACKAGES] {
+            assert_eq!(ask(nr, "bin/ls", "linux.arm64"), Err(6), "request {nr}");
+        }
+        assert_eq!(db.databases().len(), 1);
+    }
+
+    #[test]
+    fn databases_are_listed() {
+        use crate::provides::{IOC_DATABASES, parse_databases, request, serve};
+        let db = sample_db("databases");
+        let d = db.databases();
+        assert_eq!(d.len(), 1);
+        assert_eq!(
+            (
+                d[0].name.as_str(),
+                d[0].archos.to_string(),
+                d[0].version.as_str(),
+                d[0].packages,
+                d[0].primary
+            ),
+            ("main", "linux.amd64".to_string(), "20260101000000", 6, true)
+        );
+        let req = request(0, "", "", "", 256).unwrap();
+        let (got, more) = parse_databases(&serve(&db, IOC_DATABASES, &req, 256).unwrap()).unwrap();
+        assert_eq!((got, more), (d, false));
+        // resumed past the last one: nothing more
+        let req = request(0, "", "linux.amd64", "", 256).unwrap();
+        let (got, _) = parse_databases(&serve(&db, IOC_DATABASES, &req, 256).unwrap()).unwrap();
+        assert!(got.is_empty());
     }
 
     #[test]
@@ -1637,7 +1735,7 @@ mod tests {
         };
         // pinned to 3.12: that one is current
         assert_eq!(
-            names(db.list_packages("", "", false, 100)),
+            names(db.list_packages(H, "", "", false, 100).unwrap()),
             [
                 "dev-lang.python.core.3.12.8.linux.amd64",
                 "sys-apps.busybox.core.1.36.1.linux.amd64",
@@ -1645,7 +1743,7 @@ mod tests {
                 "sys-apps.coreutils.doc.9.3.linux.amd64",
             ]
         );
-        let all = db.list_packages("", "", true, 100);
+        let all = db.list_packages(H, "", "", true, 100).unwrap();
         assert_eq!(all.len(), 6);
         let py: Vec<_> = all
             .iter()
@@ -1661,7 +1759,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(db.list_packages("sys-apps.coreutils.", "", true, 100)),
+            names(
+                db.list_packages(H, "sys-apps.coreutils.", "", true, 100)
+                    .unwrap()
+            ),
             [
                 "sys-apps.coreutils.core.9.2.linux.amd64",
                 "sys-apps.coreutils.core.9.3.linux.amd64",
@@ -1670,19 +1771,23 @@ mod tests {
         );
         // paged, in version order
         assert_eq!(
-            names(db.list_packages(
-                "sys-apps.",
-                "sys-apps.coreutils.core.9.2.linux.amd64",
-                true,
-                1
-            )),
+            names(
+                db.list_packages(
+                    H,
+                    "sys-apps.",
+                    "sys-apps.coreutils.core.9.2.linux.amd64",
+                    true,
+                    1
+                )
+                .unwrap()
+            ),
             ["sys-apps.coreutils.core.9.3.linux.amd64"]
         );
         // through the ioctl, with a buffer for one entry at a time
         let mut got = Vec::new();
         let mut after = String::new();
         loop {
-            let req = request(PACKAGES_ALL, "", &after, 112).unwrap();
+            let req = request(PACKAGES_ALL, "", &after, "", 112).unwrap();
             let (page, more) =
                 parse_packages(&serve(&db, IOC_PACKAGES, &req, 112).unwrap()).unwrap();
             after = page.last().unwrap().name.clone();
@@ -1702,7 +1807,7 @@ mod tests {
         let mut all = Vec::new();
         let mut after = String::new();
         loop {
-            let req = request(0, "", &after, cap).unwrap();
+            let req = request(0, "", &after, "", cap).unwrap();
             let reply = serve(&db, IOC_LIST, &req, cap).unwrap();
             assert!(reply.len() <= cap);
             let (page, more) = parse_reply(&reply).unwrap();
@@ -1714,14 +1819,14 @@ mod tests {
             }
         }
         assert_eq!(all.len(), 7);
-        let req = request(0, "bin/ls", "", 4096).unwrap();
+        let req = request(0, "bin/ls", "", "", 4096).unwrap();
         let (ls, more) = parse_reply(&serve(&db, IOC_PROVIDES, &req, 4096).unwrap()).unwrap();
         assert_eq!((ls.len(), more), (2, false));
         assert_eq!(
             serve(
                 &db,
                 IOC_PROVIDES,
-                &request(0, "bin/nope", "", 64).unwrap(),
+                &request(0, "bin/nope", "", "", 64).unwrap(),
                 64
             ),
             Err(2)

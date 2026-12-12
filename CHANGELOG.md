@@ -14,13 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which packages provide a path (`bin/python3`), the provided paths under
   a prefix, recursively or one level at a time (like S3's delimiter), and
   the packages whose name starts with a prefix, current versions only or
-  all. Each answer has the mode and size of the file, and whether it comes
+  all, and the loaded databases with their versions. Queries name the
+  platform whose database they ask (the host's by default), which the
+  daemon loads, and downloads, if it hasn't yet. Each answer has the mode and size of the file, and whether it comes
   from the version the package name resolves to.
 - `apkg-ctl`, shipped with the daemon, runs those queries for scripts
   (`apkg-ctl provides bin/bash`, `apkg-ctl ls -d man/`,
-  `apkg-ctl packages -a dev-lang.python`). The install script installs it.
-- The library has `Db::provided`, `Db::list_provided` and
-  `Db::list_packages`, and `apkg::provides` has the protocol, a client, and
+  `apkg-ctl packages -a dev-lang.python`, `apkg-ctl databases`). By
+  default it asks this machine's platform, then `<os>.any` and `any.any`;
+  `-platform` asks another one. The install script installs it.
+- The library has `Db::provided`, `Db::list_provided`,
+  `Db::list_packages` and `Db::databases`, and `apkg::provides` has the protocol, a client, and
   `handle_ioctl`, which answers a request from its bytes: a filesystem
   serving packages its own way can answer the same ioctls.
 - The local index (format 4) keeps every provided path; older indexes are

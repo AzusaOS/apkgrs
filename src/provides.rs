@@ -15,6 +15,7 @@
 //!   stack, a container runtime, a 9p server) can answer the same ioctls
 //!   in its own namespace, and clients work unchanged.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
@@ -103,6 +104,24 @@ pub struct PackageInfo {
     pub current: bool,
     /// An unsigned image (see [`Config::unsigned`](crate::Config::unsigned)).
     pub unsigned: bool,
+}
+
+/// One loaded database, as listed by [`Db::databases`](crate::Db::databases).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatabaseInfo {
+    /// Database name, e.g. `main`.
+    pub name: String,
+    /// Platform, e.g. `linux.amd64`.
+    pub archos: crate::ArchOs,
+    /// Version stamp (`YYYYMMDDhhmmss`) of the database; empty when none
+    /// was downloaded yet.
+    pub version: String,
+    /// Number of packages (all versions).
+    pub packages: u64,
+    /// The host platform's database: the one `/pkg/<name>` serves (others
+    /// are reached with a `.os.arch` suffix).
+    pub primary: bool,
 }
 
 // ---- the index section ---------------------------------------------------
@@ -297,6 +316,8 @@ pub const IOC_PROVIDES: u8 = 1;
 pub const IOC_LIST: u8 = 2;
 /// Request number: packages whose full name starts with a prefix.
 pub const IOC_PACKAGES: u8 = 3;
+/// Request number: the loaded databases.
+pub const IOC_DATABASES: u8 = 4;
 /// [`IOC_LIST`] request flag: cut paths after the next `/` past the
 /// prefix, listing each such directory once (`man/` → `man/man1/`, ...).
 pub const LIST_COLLAPSE: u32 = 1;
@@ -306,6 +327,9 @@ pub const PACKAGES_ALL: u32 = 1;
 pub const ENTRY_CURRENT: u16 = 1;
 /// Entry flag: [`PackageInfo::unsigned`].
 pub const ENTRY_UNSIGNED: u16 = 2;
+/// Entry flag: [`DatabaseInfo::primary`] (the same bit as
+/// [`ENTRY_CURRENT`], in [`IOC_DATABASES`] replies).
+pub const ENTRY_PRIMARY: u16 = 1;
 /// Reply flag: more entries follow (resume a listing after the last path
 /// or name returned; for [`IOC_PROVIDES`], the buffer was too small for
 /// all).
@@ -324,30 +348,56 @@ pub fn ioc(nr: u8, size: usize) -> u32 {
         | u32::from(nr)
 }
 
-/// Split a request: `u32 flags`, `u32 0`, the NUL-terminated query, and
-/// for a listing the NUL-terminated path or name to resume after (empty:
-/// from the start).
-pub(crate) fn parse_request(buf: &[u8]) -> Option<(u32, &str, &str)> {
-    let flags = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
-    let rest = buf.get(8..)?;
-    let mut parts = rest.splitn(3, |&b| b == 0);
-    let query = std::str::from_utf8(parts.next()?).ok()?;
-    // the query must be NUL-terminated; `after` may be missing
-    parts.next().map(|_| ())?;
-    let after = rest[query.len() + 1..]
-        .split(|&b| b == 0)
-        .next()
-        .and_then(|a| std::str::from_utf8(a).ok())
-        .unwrap_or("");
-    Some((flags, query, after))
+/// A decoded request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Req<'a> {
+    pub flags: u32,
+    /// Path, prefix or name.
+    pub query: &'a str,
+    /// Path or name to resume a listing after; empty: from the start.
+    pub after: &'a str,
+    /// Platform of the database to ask, e.g. `linux.arm64`; empty: the
+    /// host's.
+    pub platform: &'a str,
 }
 
-/// Build a request buffer of `size` bytes.
-pub fn request(flags: u32, query: &str, after: &str, size: usize) -> Option<Vec<u8>> {
+/// Split a request: `u32 flags`, `u32 0`, then NUL-terminated strings:
+/// the query, the key to resume after, the platform. The query must be
+/// terminated; missing strings after it are empty.
+pub(crate) fn parse_request(buf: &[u8]) -> Option<Req<'_>> {
+    let flags = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    let rest = buf.get(8..)?;
+    let end = rest.iter().position(|&b| b == 0)?;
+    let query = std::str::from_utf8(&rest[..end]).ok()?;
+    let mut more = rest[end + 1..].split(|&b| b == 0);
+    let mut next = || {
+        more.next()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or("")
+    };
+    let after = next();
+    let platform = next();
+    Some(Req {
+        flags,
+        query,
+        after,
+        platform,
+    })
+}
+
+/// Build a request buffer of `size` bytes; `platform` empty for the
+/// host's database.
+pub fn request(
+    flags: u32,
+    query: &str,
+    after: &str,
+    platform: &str,
+    size: usize,
+) -> Option<Vec<u8>> {
     let mut b = Vec::with_capacity(size);
     b.extend_from_slice(&flags.to_ne_bytes());
     b.extend_from_slice(&0u32.to_ne_bytes());
-    for s in [query, after] {
+    for s in [query, after, platform] {
         if s.contains('\0') {
             return None;
         }
@@ -368,9 +418,10 @@ const ENTRY_HEAD: usize = 24;
 
 /// One reply entry as sent: three strings, a mode, a size and flags.
 /// Provided paths send (path, package, symlink target); packages send
-/// (full name, name without version, "") with mode 0.
+/// (full name, name without version, "") with mode 0; databases send
+/// (platform, name, version) with the package count as size.
 struct Wire<'a> {
-    strs: [&'a str; 3],
+    strs: [Cow<'a, str>; 3],
     mode: u32,
     size: u64,
     flags: u16,
@@ -379,7 +430,11 @@ struct Wire<'a> {
 impl<'a> From<&'a Provided> for Wire<'a> {
     fn from(p: &'a Provided) -> Wire<'a> {
         Wire {
-            strs: [&p.path, &p.package, p.symlink.as_deref().unwrap_or("")],
+            strs: [
+                Cow::Borrowed(&p.path),
+                Cow::Borrowed(&p.package),
+                Cow::Borrowed(p.symlink.as_deref().unwrap_or("")),
+            ],
             mode: p.mode,
             size: p.size,
             flags: if p.current { ENTRY_CURRENT } else { 0 },
@@ -397,10 +452,29 @@ impl<'a> From<&'a PackageInfo> for Wire<'a> {
             flags |= ENTRY_UNSIGNED;
         }
         Wire {
-            strs: [&p.name, &p.base, ""],
+            strs: [
+                Cow::Borrowed(&p.name),
+                Cow::Borrowed(&p.base),
+                Cow::Borrowed(""),
+            ],
             mode: 0,
             size: p.size,
             flags,
+        }
+    }
+}
+
+impl<'a> From<&'a DatabaseInfo> for Wire<'a> {
+    fn from(d: &'a DatabaseInfo) -> Wire<'a> {
+        Wire {
+            strs: [
+                Cow::Owned(d.archos.to_string()),
+                Cow::Borrowed(&d.name),
+                Cow::Borrowed(&d.version),
+            ],
+            mode: 0,
+            size: d.packages,
+            flags: if d.primary { ENTRY_PRIMARY } else { 0 },
         }
     }
 }
@@ -436,11 +510,11 @@ impl Reply {
         b.extend_from_slice(&(len as u32).to_ne_bytes());
         b.extend_from_slice(&e.mode.to_ne_bytes());
         b.extend_from_slice(&e.size.to_ne_bytes());
-        for s in e.strs {
+        for s in &e.strs {
             b.extend_from_slice(&(s.len() as u16).to_ne_bytes());
         }
         b.extend_from_slice(&e.flags.to_ne_bytes());
-        for s in e.strs {
+        for s in &e.strs {
             b.extend_from_slice(s.as_bytes());
             b.push(0);
         }
@@ -530,14 +604,33 @@ pub fn parse_packages(buf: &[u8]) -> Option<(Vec<PackageInfo>, bool)> {
     Some((list, more))
 }
 
+/// Decode an [`IOC_DATABASES`] reply: its entries, and whether more
+/// follow.
+pub fn parse_databases(buf: &[u8]) -> Option<(Vec<DatabaseInfo>, bool)> {
+    let (raw, more) = parse_raw(buf)?;
+    let list = raw
+        .into_iter()
+        .map(|([archos, name, version], _, size, flags)| {
+            Some(DatabaseInfo {
+                name,
+                archos: crate::ArchOs::parse(&archos)?,
+                version,
+                packages: size,
+                primary: flags & ENTRY_PRIMARY != 0,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((list, more))
+}
+
 /// Answer an apkg ioctl from `db`: `cmd` is the request number as the
 /// caller sent it, `input` the bytes it wrote (the buffer, `_IOC_SIZE(cmd)`
 /// bytes), `out_size` how many bytes it reads back (the same).
 ///
 /// Returns the reply to copy back to the caller (at most `out_size`
 /// bytes), or an errno: `ENOTTY` for a request that isn't an apkg one
-/// (pass those on to whatever else handles ioctls), `ENOENT`, `ERANGE` or
-/// `EINVAL` as `docs/ioctl.md` describes.
+/// (pass those on to whatever else handles ioctls), else as
+/// `docs/ioctl.md` describes.
 pub fn handle_ioctl(
     db: &crate::Db,
     cmd: u32,
@@ -561,34 +654,67 @@ pub(crate) fn serve(
     cap: usize,
 ) -> std::result::Result<Vec<u8>, i32> {
     const ENOENT: i32 = 2;
+    const ENXIO: i32 = 6;
     const EINVAL: i32 = 22;
     const ERANGE: i32 = 34;
     const ENOTTY: i32 = 25;
-    let (flags, query, after) = parse_request(input).ok_or(EINVAL)?;
+    let Req {
+        flags,
+        query,
+        after,
+        platform,
+    } = parse_request(input).ok_or(EINVAL)?;
     if query.len() > MAX_PATH || after.len() > MAX_PATH {
         return Err(EINVAL);
     }
+    // the database asked: loaded (and downloaded) on first use
+    let archos = if platform.is_empty() {
+        db.archos()
+    } else {
+        crate::ArchOs::parse(platform).ok_or(EINVAL)?
+    };
+    let err = |e: Error| {
+        // no such database in the repository
+        if e.is_not_found() || e.status_code().is_some_and(|c| (400..500).contains(&c)) {
+            ENXIO
+        } else {
+            e.errno()
+        }
+    };
     // ask a listing for one entry more than could possibly fit, to know
     // whether there are more
     let limit = cap / (ENTRY_HEAD + 8) + 1;
     let mut reply = Reply::new(cap);
     let more = match nr {
         IOC_PROVIDES => {
-            let all = db.provided(query).map_err(|e| e.errno())?;
+            let all = db.provided(archos, query).map_err(err)?;
             if all.is_empty() {
                 return Err(ENOENT);
             }
             !all.iter().all(|p| reply.push(p))
         }
         IOC_LIST => {
-            let list = db.list_provided(query, after, flags & LIST_COLLAPSE != 0, limit);
+            let list = db
+                .list_provided(archos, query, after, flags & LIST_COLLAPSE != 0, limit)
+                .map_err(err)?;
             let fit = list.iter().all(|p| reply.push(p));
             !fit || list.len() >= limit
         }
         IOC_PACKAGES => {
-            let list = db.list_packages(query, after, flags & PACKAGES_ALL != 0, limit);
+            let list = db
+                .list_packages(archos, query, after, flags & PACKAGES_ALL != 0, limit)
+                .map_err(err)?;
             let fit = list.iter().all(|p| reply.push(p));
             !fit || list.len() >= limit
+        }
+        IOC_DATABASES => {
+            // few: no limit, `after` is the platform to resume after
+            let list: Vec<_> = db
+                .databases()
+                .into_iter()
+                .filter(|d| after.is_empty() || d.archos.to_string().as_str() > after)
+                .collect();
+            !list.iter().all(|d| reply.push(d))
         }
         _ => return Err(ENOTTY),
     };
@@ -641,19 +767,22 @@ type PageParser<T> = fn(&[u8]) -> Option<(Vec<T>, bool)>;
 /// Run a paged listing to the end: `key` gives the resume point of an
 /// entry.
 #[cfg(feature = "fuse")]
+#[allow(clippy::too_many_arguments)]
 fn paged<T>(
     mount: &std::path::Path,
     nr: u8,
     flags: u32,
     prefix: &str,
+    platform: Option<crate::ArchOs>,
     parse: PageParser<T>,
-    key: fn(&T) -> &str,
+    key: fn(&T) -> String,
 ) -> std::io::Result<Vec<T>> {
+    let platform = platform.map(|a| a.to_string()).unwrap_or_default();
     let mut out: Vec<T> = Vec::new();
     loop {
-        let after = out.last().map(key).unwrap_or("");
-        let mut req =
-            request(flags, prefix, after, CLIENT_BUF).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let after = out.last().map(key).unwrap_or_default();
+        let mut req = request(flags, prefix, &after, &platform, CLIENT_BUF)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
         ioctl(mount, nr, &mut req)?;
         let (page, more) = parse(&req).ok_or(std::io::ErrorKind::InvalidData)?;
         let progress = !page.is_empty();
@@ -665,41 +794,94 @@ fn paged<T>(
 }
 
 /// Ask the daemon mounted on `mount` (e.g. `/pkg/main`) which packages
-/// provide `path`, best first. `NotFound` when none does.
+/// of `platform`'s database (`None`: the daemon's host platform) provide
+/// `path`, best first. `NotFound` when none does.
 #[cfg(feature = "fuse")]
-pub fn query(mount: &std::path::Path, path: &str) -> std::io::Result<Vec<Provided>> {
-    let mut req = request(0, path, "", CLIENT_BUF).ok_or(std::io::ErrorKind::InvalidInput)?;
+pub fn query(
+    mount: &std::path::Path,
+    platform: Option<crate::ArchOs>,
+    path: &str,
+) -> std::io::Result<Vec<Provided>> {
+    let platform = platform.map(|a| a.to_string()).unwrap_or_default();
+    let mut req =
+        request(0, path, "", &platform, CLIENT_BUF).ok_or(std::io::ErrorKind::InvalidInput)?;
     ioctl(mount, IOC_PROVIDES, &mut req)?;
     let (list, _) = parse_reply(&req).ok_or(std::io::ErrorKind::InvalidData)?;
     Ok(list)
 }
 
 /// Ask the daemon mounted on `mount` for every path starting with
-/// `prefix` (see [`LIST_COLLAPSE`] for `collapse`), with its best
-/// provider, in byte order.
+/// `prefix` in `platform`'s database (see [`LIST_COLLAPSE`] for
+/// `collapse`), with its best provider, in byte order.
 #[cfg(feature = "fuse")]
 pub fn list(
     mount: &std::path::Path,
+    platform: Option<crate::ArchOs>,
     prefix: &str,
     collapse: bool,
 ) -> std::io::Result<Vec<Provided>> {
     let flags = if collapse { LIST_COLLAPSE } else { 0 };
-    paged(mount, IOC_LIST, flags, prefix, parse_reply, |p| &p.path)
+    paged(mount, IOC_LIST, flags, prefix, platform, parse_reply, |p| {
+        p.path.clone()
+    })
 }
 
-/// Ask the daemon mounted on `mount` for the packages whose full name
-/// starts with `prefix`, in version order: the current version of each,
-/// or with `all` every version.
+/// Ask the daemon mounted on `mount` for its loaded databases.
+#[cfg(feature = "fuse")]
+pub fn databases(mount: &std::path::Path) -> std::io::Result<Vec<DatabaseInfo>> {
+    let mut out: Vec<DatabaseInfo> = Vec::new();
+    loop {
+        let after = out.last().map(|d| d.archos.to_string()).unwrap_or_default();
+        let mut req =
+            request(0, "", &after, "", CLIENT_BUF).ok_or(std::io::ErrorKind::InvalidInput)?;
+        ioctl(mount, IOC_DATABASES, &mut req)?;
+        let (page, more) = parse_databases(&req).ok_or(std::io::ErrorKind::InvalidData)?;
+        let progress = !page.is_empty();
+        out.extend(page);
+        if !more || !progress {
+            return Ok(out);
+        }
+    }
+}
+
+/// Ask the daemon mounted on `mount` for the packages of `platform`'s
+/// database whose full name starts with `prefix`, in version order: the
+/// current version of each, or with `all` every version.
 #[cfg(feature = "fuse")]
 pub fn packages(
     mount: &std::path::Path,
+    platform: Option<crate::ArchOs>,
     prefix: &str,
     all: bool,
 ) -> std::io::Result<Vec<PackageInfo>> {
     let flags = if all { PACKAGES_ALL } else { 0 };
-    paged(mount, IOC_PACKAGES, flags, prefix, parse_packages, |p| {
-        &p.name
-    })
+    paged(
+        mount,
+        IOC_PACKAGES,
+        flags,
+        prefix,
+        platform,
+        parse_packages,
+        |p| p.name.clone(),
+    )
+}
+
+/// The databases a query with no platform given should cover, in order:
+/// the host platform's, then its OS's `any` architecture, then `any.any`
+/// (architecture-independent packages).
+pub fn default_platforms() -> Vec<crate::ArchOs> {
+    use crate::{Arch, ArchOs, Os};
+    let host = ArchOs::host();
+    let mut v = vec![host];
+    for ao in [
+        ArchOs::new(host.os, Arch::Any),
+        ArchOs::new(Os::Any, Arch::Any),
+    ] {
+        if !v.contains(&ao) {
+            v.push(ao);
+        }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -780,16 +962,36 @@ mod tests {
 
     #[test]
     fn wire_roundtrip() {
-        let req = request(LIST_COLLAPSE, "man/man1/a", "man/man1/awk.1", 256).unwrap();
+        let req = request(
+            LIST_COLLAPSE,
+            "man/man1/a",
+            "man/man1/awk.1",
+            "linux.arm64",
+            256,
+        )
+        .unwrap();
         assert_eq!(req.len(), 256);
         assert_eq!(
             parse_request(&req),
-            Some((LIST_COLLAPSE, "man/man1/a", "man/man1/awk.1"))
+            Some(Req {
+                flags: LIST_COLLAPSE,
+                query: "man/man1/a",
+                after: "man/man1/awk.1",
+                platform: "linux.arm64"
+            })
         );
-        // no `after` at all
+        // no `after` nor platform at all (an older client)
         let mut short = vec![0u8; 8];
         short.extend_from_slice(b"bin/ls\0");
-        assert_eq!(parse_request(&short), Some((0, "bin/ls", "")));
+        assert_eq!(
+            parse_request(&short),
+            Some(Req {
+                flags: 0,
+                query: "bin/ls",
+                after: "",
+                platform: ""
+            })
+        );
         // unterminated query
         let mut bad = vec![0u8; 8];
         bad.extend_from_slice(b"bin/ls");

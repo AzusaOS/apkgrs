@@ -120,13 +120,19 @@ bin/bash	app-shells.bash.core.5.3.p9.linux.amd64	100755	4709000	current
 $ apkg-ctl ls man/man1/zsh            # provided paths starting with man/man1/zsh
 $ apkg-ctl ls -d man/                 # the directories under man/: man/man1/, ...
 $ apkg-ctl packages dev-lang.python   # packages, current versions (-a: all)
+$ apkg-ctl databases                  # loaded databases and their versions
+linux.amd64	main	20261212093000	13746	primary
 ```
 
 When several versions of a package have the file, the one its name resolves
 to (`/pkg/main/dev-lang.python.core`, pins included) is used, or else the
-newest that has it, marked `older`. The protocol, for programs in any
+newest that has it, marked `older`. Queries cover this machine's platform,
+then the architecture-independent `linux.any` and `any.any`;
+`-platform linux.arm64` asks another platform's database, which the daemon
+loads (and downloads) if needed. The protocol, for programs in any
 language, is described in [docs/ioctl.md](docs/ioctl.md); the library has
-`Db::provided`, `Db::list_provided` and `Db::list_packages`.
+`Db::provided`, `Db::list_provided`, `Db::list_packages` and
+`Db::databases`.
 
 ### Unsigned packages
 

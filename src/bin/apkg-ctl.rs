@@ -2,15 +2,22 @@
 //! ioctls on its mount (see `apkg::provides`). Output is tab-separated,
 //! one line per result.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::exit;
+
+use apkg::ArchOs;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: apkg-ctl [-db <name>] [-base <dir>] <command> [args]\n\
+        "usage: apkg-ctl [-db <name>] [-base <dir>] [-platform <os.arch>] <command> [args]\n\
          \n\
          Queries the running apkg daemon (mounted on <base>/<db>; default: /pkg/main,\n\
          or ~/pkg/main when only that one is mounted).\n\
+         \n\
+         Queries cover the database of -platform (e.g. linux.arm64), which the daemon\n\
+         loads if needed. Without it: this machine's platform, then <os>.any and\n\
+         any.any (architecture-independent packages), in that order.\n\
          \n\
          commands:\n  \
            provides <path>         packages that provide <path> (e.g. bin/python3), best first\n  \
@@ -18,14 +25,17 @@ fn usage() -> ! {
                                    -d: list each directory past <prefix> once\n  \
            packages [-a] [<prefix>]\n  \
                                    packages whose full name starts with <prefix>, the\n  \
-                                   current version of each; -a: every version\n\
+                                   current version of each; -a: every version\n  \
+           databases               the loaded databases (the host platform's, and those\n  \
+                                   of other platforms looked up since)\n\
          \n\
          output (tab-separated):\n  \
            provides, ls: path, package, octal mode, size, current|older, symlink target\n  \
                          (\"older\": only another version than the one the package's\n  \
                          name resolves to has it)\n  \
            packages:     full name, name without version, size, current|older,\n  \
-                         signed|unsigned\n\
+                         signed|unsigned\n  \
+           databases:    platform, name, version, package count, primary|other\n\
          \n\
          exit status: 0 found, 1 nothing found, 2 error"
     );
@@ -57,11 +67,22 @@ fn state(current: bool) -> &'static str {
 fn main() {
     let mut db = "main".to_string();
     let mut base = None;
+    let mut platform = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next_if(|a| a.starts_with('-')) {
         match a.trim_start_matches('-') {
             "db" => db = args.next().unwrap_or_else(|| usage()),
             "base" => base = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
+            "platform" => {
+                let p = args.next().unwrap_or_else(|| usage());
+                match ArchOs::parse(&p) {
+                    Some(ao) => platform = Some(ao),
+                    None => {
+                        eprintln!("apkg-ctl: unknown platform {p:?} (e.g. linux.amd64)");
+                        exit(2)
+                    }
+                }
+            }
             "h" | "help" => usage(),
             _ => usage(),
         }
@@ -80,6 +101,7 @@ fn main() {
         "provides" => &[],
         "ls" => &["-d"],
         "packages" => &["-a"],
+        "databases" => &[],
         _ => usage(),
     };
     if flags.iter().any(|f| !allowed.contains(&f.as_str())) {
@@ -90,27 +112,71 @@ fn main() {
         eprintln!("apkg-ctl: {} is not mounted", m.display());
         exit(2)
     }
+    let platforms = match platform {
+        Some(p) => vec![p],
+        None => apkg::provides::default_platforms(),
+    };
     let mut out = String::new();
     let res = match cmd.as_str() {
         "provides" => {
             let path = arg.unwrap_or_else(|| usage());
-            apkg::provides::query(&m, &path).map(|l| provided(&mut out, &l))
+            each(&m, &platforms, |m, p| {
+                match apkg::provides::query(m, p, &path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                    r => r,
+                }
+            })
+            .map(|l| provided(&mut out, &l.concat()))
         }
-        "ls" => apkg::provides::list(&m, arg.as_deref().unwrap_or(""), flag("-d"))
-            .map(|l| provided(&mut out, &l)),
-        _ => apkg::provides::packages(&m, arg.as_deref().unwrap_or(""), flag("-a")).map(|l| {
-            for p in &l {
-                let kind = if p.unsigned { "unsigned" } else { "signed" };
-                out.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{kind}\n",
-                    p.name,
-                    p.base,
-                    p.size,
-                    state(p.current)
-                ));
+        "ls" => {
+            let prefix = arg.as_deref().unwrap_or("");
+            each(&m, &platforms, |m, p| {
+                apkg::provides::list(m, p, prefix, flag("-d"))
+            })
+            .map(|lists| {
+                // one entry per path, from the first platform that has it
+                let mut merged = BTreeMap::new();
+                for e in lists.into_iter().flatten() {
+                    merged.entry(e.path.clone()).or_insert(e);
+                }
+                provided(&mut out, &merged.into_values().collect::<Vec<_>>())
+            })
+        }
+        "databases" => {
+            if arg.is_some() {
+                usage();
             }
-            l.len()
-        }),
+            apkg::provides::databases(&m).map(|l| {
+                for d in &l {
+                    let kind = if d.primary { "primary" } else { "other" };
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\t{}\t{kind}\n",
+                        d.archos, d.name, d.version, d.packages
+                    ));
+                }
+                l.len()
+            })
+        }
+        _ => {
+            let prefix = arg.as_deref().unwrap_or("");
+            each(&m, &platforms, |m, p| {
+                apkg::provides::packages(m, p, prefix, flag("-a"))
+            })
+            .map(|lists| {
+                let l = lists.concat();
+                for p in &l {
+                    let kind = if p.unsigned { "unsigned" } else { "signed" };
+                    out.push_str(&format!(
+                        "{}\t{}\t{}\t{}\t{kind}\n",
+                        p.name,
+                        p.base,
+                        p.size,
+                        state(p.current)
+                    ));
+                }
+                l.len()
+            })
+        }
     };
     match res {
         Ok(n) => {
@@ -118,11 +184,35 @@ fn main() {
             exit(if n == 0 { 1 } else { 0 })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => exit(1),
+        // ENXIO: the daemon could not load that platform's database
+        Err(e) if e.raw_os_error() == Some(6) => {
+            eprintln!("apkg-ctl: the repository has no {} database", platforms[0]);
+            exit(2)
+        }
         Err(e) => {
             eprintln!("apkg-ctl: {}: {e}", m.display());
             exit(2)
         }
     }
+}
+
+/// Run `f` for each platform, in order. The first one's failure is the
+/// result; the fallbacks after it (`<os>.any`, `any.any`) are skipped
+/// when they fail (not in the repository, or offline).
+fn each<T>(
+    m: &Path,
+    platforms: &[ArchOs],
+    f: impl Fn(&Path, Option<ArchOs>) -> std::io::Result<Vec<T>>,
+) -> std::io::Result<Vec<Vec<T>>> {
+    let mut out = Vec::new();
+    for (i, &p) in platforms.iter().enumerate() {
+        match f(m, Some(p)) {
+            Ok(l) => out.push(l),
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
 }
 
 /// Print provided paths; returns how many.
