@@ -1746,4 +1746,269 @@ mod tests {
             "400 Bad Request"
         );
     }
+
+    // ---- randomized robustness of the control socket ----
+
+    /// xorshift64*: deterministic random inputs (a seed reproduces a
+    /// failure), without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Rng {
+            Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+            &xs[self.below(xs.len())]
+        }
+
+        /// Up to `max` pieces of `parts` in a row.
+        fn join(&mut self, parts: &[&str], max: usize) -> String {
+            (0..self.below(max + 1))
+                .map(|_| *self.pick(parts))
+                .collect()
+        }
+    }
+
+    /// Hands out its bytes in chunks of random sizes, then the end of the
+    /// stream; counts what was read.
+    struct Chunked {
+        data: Vec<u8>,
+        pos: usize,
+        rng: Rng,
+    }
+
+    impl Read for Chunked {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.data.len() - self.pos;
+            let n = buf.len().min(left).min(1 + self.rng.below(200));
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl TimedRead for Chunked {
+        fn set_read_timeout(&self, _: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A random request head: mostly plausible lines, with odd line ends,
+    /// long runs, invalid UTF-8 and stray bytes.
+    fn random_head(rng: &mut Rng) -> Vec<u8> {
+        const LINE: &[&str] = &[
+            "GET ",
+            "HEAD ",
+            "POST ",
+            "/",
+            "apkgdb/",
+            "main",
+            "?",
+            "&",
+            "sub=",
+            "action=list",
+            "linux.arm64",
+            "=",
+            " ",
+            "HTTP/1.1",
+            "Host: x",
+            ": ",
+            "\t",
+            "%00",
+            "é",
+            "\r",
+        ];
+        const ENDS: &[&str] = &["\r\n", "\n", "\r\n", "\n\r", ""];
+        let mut b = Vec::new();
+        for _ in 0..rng.below(12) {
+            b.extend_from_slice(rng.join(LINE, 12).as_bytes());
+            match rng.below(20) {
+                0 => b.extend(std::iter::repeat_n(b'A', rng.below(20_000))),
+                1 => b.extend_from_slice(&[0xff, 0xfe, 0x80, 0]),
+                2 => b.extend((0..rng.below(64)).map(|_| rng.next() as u8)),
+                _ => {}
+            }
+            b.extend_from_slice(rng.pick(ENDS).as_bytes());
+        }
+        if rng.below(2) == 0 {
+            b.extend_from_slice(b"\r\n");
+        }
+        b
+    }
+
+    #[test]
+    fn random_heads_are_read_within_the_limits() {
+        let mut rng = Rng::new(11);
+        let start = Instant::now();
+        for case in 0..5_000 {
+            let lim = if rng.below(2) == 0 {
+                test_limits()
+            } else {
+                CTRL_LIMITS
+            };
+            let data = random_head(&mut rng);
+            // the result does not depend on how the bytes arrive
+            let mut results = Vec::new();
+            for seed in [1, 2, rng.next()] {
+                let mut r = Chunked {
+                    data: data.clone(),
+                    pos: 0,
+                    rng: Rng::new(seed),
+                };
+                let got = read_head(&mut r, &lim, far());
+                assert!(r.pos <= lim.max_head, "case {case}: read {} bytes", r.pos);
+                results.push(got);
+            }
+            assert!(
+                results.windows(2).all(|w| w[0] == w[1]),
+                "case {case}: {results:?}"
+            );
+            match &results[0] {
+                Ok(line) => {
+                    assert!(!line.contains('\n'), "case {case}");
+                    // (invalid bytes count as one character each)
+                    assert!(line.chars().count() <= lim.max_line, "case {case}");
+                }
+                Err(Reject::Closed) => assert!(data.is_empty(), "case {case}"),
+                Err(Reject::Timeout) => panic!("case {case}: timed out"),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn query_params_are_whole_keys() {
+        const PARTS: &[&str] = &[
+            "sub",
+            "action",
+            "=",
+            "&",
+            "list",
+            "linux.arm64",
+            "s",
+            "é",
+            "",
+        ];
+        let mut rng = Rng::new(12);
+        for case in 0..20_000 {
+            let q = rng.join(PARTS, 10);
+            let key = *rng.pick(&["sub", "action", "", "s"]);
+            // the first `key=value` (or bare `key`) of the `&`-separated
+            // pairs, as written by hand
+            let want = q.split('&').find_map(|kv| match kv.split_once('=') {
+                Some((k, v)) if k == key => Some(v),
+                None if kv == key => Some(""),
+                _ => None,
+            });
+            assert_eq!(query_param(&q, key), want, "case {case}: {q:?} {key:?}");
+        }
+    }
+
+    #[test]
+    fn random_targets_get_an_answer() {
+        const TARGET: &[&str] = &[
+            "/",
+            "apkgdb",
+            "/apkgdb/",
+            "main",
+            "other",
+            "?",
+            "&",
+            "sub=",
+            "action=",
+            "list",
+            "linux.amd64",
+            "linux.arm64",
+            "any.any",
+            "darwin.riscv64",
+            "nope",
+            "=",
+            "%2F",
+            "..",
+            "é",
+            "\u{0}",
+        ];
+        let (db, _) = unsigned_db("fuzz-route");
+        let ctrl = Ctrl::new(db);
+        let mut rng = Rng::new(13);
+        let start = Instant::now();
+        for case in 0..3_000 {
+            let method = *rng.pick(&["GET", "HEAD", "POST", "", "get", "GET\u{0}"]);
+            let target = rng.join(TARGET, 10);
+            let t = Instant::now();
+            let (status, body) = ctrl.route(method, &target);
+            assert!(t.elapsed() < Duration::from_secs(1), "case {case}: slow");
+            assert!(
+                [
+                    "200 OK",
+                    "400 Bad Request",
+                    "404 Not Found",
+                    "405 Method Not Allowed",
+                    "500 Internal Server Error",
+                    "503 Service Unavailable",
+                ]
+                .contains(&status),
+                "case {case}: {method:?} {target:?}: {status}"
+            );
+            assert!(!body.is_empty(), "case {case}");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn random_bytes_on_the_socket_get_a_response() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let lim = CtrlLimits {
+            max_conns: 64,
+            ..CTRL_LIMITS
+        };
+        let handler: Arc<Handler> = Arc::new(|_: &str, _: &str| ("200 OK", "ok\n".to_string()));
+        std::thread::spawn(move || serve_tcp(l, lim, Arc::default(), handler));
+        let mut rng = Rng::new(14);
+        let start = Instant::now();
+        for case in 0..200 {
+            let data = random_head(&mut rng);
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // the server may answer (and close) before all is sent
+            let _ = c.write_all(&data);
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let mut out = Vec::new();
+            let _ = c.read_to_end(&mut out);
+            assert!(
+                out.starts_with(b"HTTP/1.1 ") || (out.is_empty() && data.is_empty()),
+                "case {case}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 }
