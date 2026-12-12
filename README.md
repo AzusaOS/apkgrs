@@ -217,8 +217,8 @@ The repository is untrusted. Everything is verified before it is used:
    before it is served, whether it was just downloaded or read back from the
    local cache. A damaged or partial cache heals itself.
 
-The Go implementation trusted the TLS channel for package data. This port
-verifies each block itself, so it would stay safe even over plain HTTP.
+Package data does not rely on the TLS channel: every block is verified, so
+it would stay safe even over plain HTTP.
 
 ## Building
 
@@ -259,32 +259,6 @@ the live repository:
 
 `QEMU`, `VMTEST_DIR` (default `target/vmtest`, the package cache is kept
 there) and `VMTEST_TIMEOUT` can be set. CI runs it after the fullrust build.
-
-## Differences from the Go version
-
-* The local index is a single file (`<db>.<os>.<arch>.apkgdb`), not a bolt
-  database: a checksummed head read at open, then the ld.so.cache entries
-  and package metadata, each with its own checksum, read on demand. Existing package caches under `<data>/<db>/` are reused
-  as they are, and every block is re-verified on first access.
-* Package blocks are verified against the hash table (a TODO in the Go code).
-* `ld.so.cache` keeps one entry per (soname, flags) pair, so 32-bit and 64-bit
-  libraries with the same soname coexist. The Go version kept one per soname.
-* Graceful restart hands over the inode numbering too, so the kernel's
-  existing references stay valid. The Go version waited for a second FUSE
-  INIT that never comes, and renumbered inodes.
-* The self-updater only installs builds of this daemon. It recognizes them
-  by a marker string, so it never switches back to the Go binary.
-* `apkg-index` can set and remove pins (`-pin`, `-unpin`). The Go tools had
-  no way to do it.
-* The package cache is cleaned: files unused for 30 days are deleted. The Go
-  daemon kept everything forever.
-* Idle packages are unloaded from memory after 10 minutes (their files are
-  kept), and recently used ones are filled in while idle, as smartremote did
-  for the Go daemon. A block served corrupt is not downloaded again for 10
-  minutes.
-* `-load_unsigned` picks the latest version among unsigned images when a
-  name matches several (the Go daemon picked one at random), only matches
-  prefixes ending at a `.`, and works without any database or network.
 
 ## License
 
