@@ -619,6 +619,11 @@ impl Store {
         self.pins.get(channel)?.get(prefix).map(String::as_str)
     }
 
+    /// Whether there is any pin, of any channel.
+    pub(crate) fn has_pins(&self) -> bool {
+        !self.pins.is_empty()
+    }
+
     /// All pins as (channel, prefix, version), ordered by channel then
     /// prefix.
     pub fn pins(&self) -> impl Iterator<Item = (&str, &str, &str)> {

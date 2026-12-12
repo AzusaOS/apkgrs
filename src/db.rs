@@ -988,9 +988,14 @@ impl Db {
                 self.instantiate(&store, p, sub.archos, None)?,
             ));
         }
-        let channel = self.shared.channel.read_or_recover();
-        let p = resolve(&store, &channel, name, true).ok_or(Error::NotFound)?;
-        drop(channel);
+        // the channel only matters with pins (and is behind a lock)
+        let p = if store.has_pins() {
+            let channel = self.shared.channel.read_or_recover();
+            resolve(&store, &channel, name, true)
+        } else {
+            resolve(&store, LATEST_CHANNEL, name, true)
+        }
+        .ok_or(Error::NotFound)?;
         Ok(Lookup::PackageLink(
             self.instantiate(&store, p, sub.archos, None)?,
         ))

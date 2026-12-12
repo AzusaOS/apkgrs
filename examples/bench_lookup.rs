@@ -281,33 +281,37 @@ fn main() {
         time("partial: base, latest channel", &bases, lookup(&db));
         db.set_channel(apkg::DEFAULT_CHANNEL);
 
-        // concurrent warm lookups
-        let threads = 8;
-        let mut d = Duration::MAX;
-        for _ in 0..REPS {
-            let t = Instant::now();
-            std::thread::scope(|s| {
-                for k in 0..threads {
-                    let (db, full, bases) = (&db, &full, &bases);
-                    s.spawn(move || {
-                        for (i, n) in full.iter().enumerate() {
-                            if i % threads == k {
-                                let _ = db.lookup(n);
-                                let _ = db.lookup(&bases[i % bases.len()]);
-                            }
+        // concurrent warm lookups: the same work split between threads
+        const PASSES: usize = 10;
+        for (what, items) in [("exact", &full), ("partial", &bases)] {
+            for threads in [1, 4, 8] {
+                let mut d = Duration::MAX;
+                for _ in 0..REPS {
+                    let t = Instant::now();
+                    std::thread::scope(|s| {
+                        for k in 0..threads {
+                            let db = &db;
+                            s.spawn(move || {
+                                for _ in 0..PASSES {
+                                    for n in items.iter().skip(k).step_by(threads) {
+                                        let _ = db.lookup(n);
+                                    }
+                                }
+                            });
                         }
                     });
+                    d = d.min(t.elapsed());
                 }
-            });
-            d = d.min(t.elapsed());
+                let ops = items.len() * PASSES;
+                println!(
+                    "{:<44} {:>8} ops {:>10.3} ms {:>10.0} ns/op (wall)",
+                    format!("{what}, {threads} threads (warm)"),
+                    ops,
+                    d.as_secs_f64() * 1e3,
+                    d.as_nanos() as f64 / ops as f64
+                );
+            }
         }
-        println!(
-            "{:<44} {:>8} ops {:>10.3} ms {:>10.0} ns/op (wall)",
-            format!("{threads} threads, exact + partial (warm)"),
-            full.len() * 2,
-            d.as_secs_f64() * 1e3,
-            d.as_nanos() as f64 / (full.len() * 2) as f64
-        );
 
         // provided paths
         let db = open(dir, None);
