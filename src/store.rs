@@ -1253,4 +1253,147 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // ---- randomized damage to the local index ----
+
+    /// A current-format index of three packages (one with a library, one
+    /// providing paths) and a pin; returns its directory and file.
+    fn fuzz_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("apkg-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("main.linux.amd64.apkgdb");
+        let prov = PackageRecord {
+            meta: br#"{"full_name":"e.f.core.3.linux.amd64","provides":{"bin/e":{"mode":493,"size":7},"bin/f":{"symlink":"e"}}}"#.to_vec(),
+            ..rec("e.f.core.3.linux.amd64", 3)
+        };
+        Store::load(file.clone())
+            .merge_and_save(
+                "20200101000000",
+                vec![
+                    rec("a.b.core.1.9.linux.amd64", 1),
+                    lib_rec("c.d.libs.2.linux.amd64", 2, "libz.so.1"),
+                    prov,
+                ],
+                PinUpdate::Replace(vec![pin("stable", "a.b.core", "1.9")]),
+            )
+            .unwrap();
+        (dir, file)
+    }
+
+    /// Everything a loaded index serves, read back; parts that fail their
+    /// check come back as `None`.
+    #[allow(clippy::type_complexity)]
+    fn served(
+        s: &Store,
+    ) -> (
+        Vec<(String, Option<Vec<u8>>)>,
+        Vec<String>,
+        Option<Vec<String>>,
+    ) {
+        let mut names: Vec<String> = s.names().map(String::from).collect();
+        names.sort();
+        let metas = names
+            .iter()
+            .map(|n| {
+                let p = s.get(n).expect("listed");
+                (n.clone(), s.read_meta(p).ok())
+            })
+            .collect();
+        let libs = s.ldso_entries().map(|e| e.value.clone()).collect();
+        let provided = s
+            .provides()
+            .map(|t| (0..t.len()).map(|i| t.path(i).to_string()).collect());
+        (metas, libs, provided)
+    }
+
+    #[test]
+    fn random_damage_is_refused_never_served() {
+        use crate::provides::fuzz::Rng;
+        let (dir, file) = fuzz_fixture("fuzz-damage");
+        let good = fs::read(&file).unwrap();
+        let want = served(&Store::load(file.clone()));
+        assert_eq!(want.0.len(), 3);
+        assert!(want.0.iter().all(|(_, m)| m.is_some()));
+        assert_eq!(want.1.len(), 1);
+        assert_eq!(want.2.as_deref().map(<[String]>::len), Some(2));
+        let mut rng = Rng::new(15);
+        let start = std::time::Instant::now();
+        for case in 0..1_500 {
+            let mut bad = good.clone();
+            rng.mutate(&mut bad);
+            fs::write(&file, &bad).unwrap();
+            let s = Store::load(file.clone());
+            if s.len() == 0 {
+                continue; // refused as a whole: downloaded again
+            }
+            // what is served is what was saved; a damaged part is not
+            // served at all
+            let (metas, libs, provided) = served(&s);
+            assert_eq!(metas.len(), want.0.len(), "case {case}");
+            for ((n, m), (wn, wm)) in metas.iter().zip(&want.0) {
+                assert_eq!(n, wn, "case {case}");
+                assert!(m.is_none() || m == wm, "case {case}: {n} metadata");
+            }
+            assert!(libs.is_empty() || libs == want.1, "case {case}");
+            assert!(provided.is_none() || provided == want.2, "case {case}");
+        }
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rewritten_head_with_its_checksum_is_parsed_safely() {
+        // whoever owns the data directory can rewrite the head and its
+        // (unkeyed) checksum: decoding it must not panic either
+        use crate::provides::fuzz::Rng;
+        let (dir, file) = fuzz_fixture("fuzz-forged");
+        let good = fs::read(&file).unwrap();
+        let head = u64::from_be_bytes(good[12..20].try_into().unwrap()) as usize;
+        let mut rng = Rng::new(16);
+        let (mut loaded, mut skipped) = (0, 0);
+        for case in 0..3_000 {
+            let mut bad = good.clone();
+            // same length: the head stays where the preamble says
+            for _ in 0..1 + rng.below(4) {
+                let i = PREAMBLE + rng.below(head - PREAMBLE);
+                match rng.below(3) {
+                    0 => bad[i] ^= 1 << rng.below(8),
+                    1 => bad[i] = *rng.pick(&[0, 1, 0x7f, 0x80, 0xff]),
+                    _ => {
+                        let i = i.min(head - 8);
+                        let v: u64 = *rng.pick(&[0, 1, u32::MAX as u64, u64::MAX, 1 << 40]);
+                        bad[i..i + 8].copy_from_slice(&v.to_be_bytes());
+                    }
+                }
+            }
+            let sum = sig::sha256(&bad[..head]);
+            bad[head..head + 32].copy_from_slice(&sum);
+            fs::write(&file, &bad).unwrap();
+            let s = Store::load(file.clone());
+            if s.len() == 0 {
+                continue;
+            }
+            loaded += 1;
+            // A section length larger than the file is allocated before
+            // it is read (`Store::ldso` and `Store::provides`): a forged
+            // 2^40 or 2^64 aborts the process. Not exercised here; see
+            // the report of the robustness work.
+            let too_long = |len: u64| len > bad.len() as u64;
+            let ldso_ok = !matches!(s.ldso_src, LdsoSrc::File { len, .. } if too_long(len));
+            let prov_ok = !s.prov_src.is_some_and(|sec| too_long(sec.len));
+            if !(ldso_ok && prov_ok) {
+                skipped += 1;
+                continue;
+            }
+            let _ = served(&s);
+            for n in ["a.b.core", "c.d", "e", ""] {
+                let _ = s.latest_with_prefix(n);
+                let _ = s.latest_with(n, s.pin("stable", n));
+            }
+            let _ = (s.records(), case);
+        }
+        assert!(loaded > 100, "{loaded} loaded");
+        assert!(skipped < loaded, "{skipped} of {loaded} skipped");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

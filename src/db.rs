@@ -3311,7 +3311,7 @@ mod tests {
         for case in 0..20_000 {
             // 0, 6 and 7 are no apkg request
             let nr = rng.below(8) as u8;
-            let mut text = |rng: &mut Rng| match rng.below(6) {
+            let text = |rng: &mut Rng| match rng.below(6) {
                 0 => rng.pick(&paths).clone(),
                 1 => {
                     let p = rng.pick(&paths).clone();
