@@ -4,6 +4,14 @@
 //! cargo run --release --example bench -- <cache dir> [package...]
 //! ```
 //!
+//! ```text
+//! cargo run --release --example bench -- --many <N> <cache dir> [budget MiB]
+//! ```
+//!
+//! reads files in `N` packages spread over the database (downloading what
+//! is read) and reports the memory they hold: charged to the budget (see
+//! `apkg::membudget`) and resident.
+//!
 //! Each package is downloaded in full first (not timed). Every timed
 //! section then runs on a freshly opened [`Db`] (offline), so it starts
 //! with cold in-memory caches; sections marked "warm" repeat the same work
@@ -325,8 +333,123 @@ fn par(threads: usize, f: impl Fn() -> u64 + Sync) -> u64 {
     })
 }
 
+/// Resident memory of this process, in KiB (Linux).
+fn rss_kib() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Touch `n` packages spread over the database: walk each one's tree and
+/// read up to 4 MiB of its files, like a caller using many packages at
+/// once. Reports what each package charged to the memory budget (opened:
+/// hash table and fixed state; walked: listings and attributes; read:
+/// caches), the total, and resident memory along the way.
+fn many(dir: &str, n: usize, budget_mib: Option<u64>) -> apkg::Result<()> {
+    use apkg::membudget::{cache_budget, cache_used, set_cache_budget};
+    if let Some(b) = budget_mib {
+        set_cache_budget(b << 20);
+    }
+    apkg::set_quiet(true);
+    let db = Db::open(Config::new("main", dir))?;
+    let names = db.list();
+    let step = (names.len() / n.max(1)).max(1);
+    let rss0 = rss_kib();
+    println!("budget {} MiB", cache_budget() >> 20);
+    let start = Instant::now();
+    let mut done = 0;
+    // (opened, walked, read) bytes charged by each package, while the
+    // budget was not reached
+    let mut charged: Vec<(u64, u64, u64, String)> = Vec::new();
+    for name in names.iter().step_by(step).take(n) {
+        let Ok(p) = db.find(name) else { continue };
+        let u0 = cache_used();
+        if p.stat("/").is_err() {
+            continue;
+        }
+        let u1 = cache_used();
+        let mut tree = Tree {
+            files: Vec::new(),
+            dirs: Vec::new(),
+        };
+        if walk(&p, "/", &mut tree).is_err() {
+            continue;
+        }
+        let u2 = cache_used();
+        let mut left: u64 = 4 << 20;
+        for (path, size) in &tree.files {
+            if left == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; (*size).min(left).min(1 << 20) as usize];
+            let got = p.read_at(path, 0, &mut buf)?;
+            left -= (got as u64).min(left);
+        }
+        let u3 = cache_used();
+        if u3 <= cache_budget() && u1 >= u0 && u2 >= u1 && u3 >= u2 {
+            charged.push((
+                u1 - u0,
+                u2 - u1,
+                u3 - u2,
+                format!("{} ({} files)", p.name(), tree.files.len()),
+            ));
+        }
+        done += 1;
+        if done % 25 == 0 {
+            println!(
+                "{done} packages: charged {:.1} MiB, rss {} MiB (+{} MiB)",
+                cache_used() as f64 / (1 << 20) as f64,
+                rss_kib() >> 10,
+                rss_kib().saturating_sub(rss0) >> 10,
+            );
+        }
+    }
+    println!(
+        "touched {done} packages in {:.2}s: charged {:.1} MiB, rss {} MiB (+{} MiB)",
+        start.elapsed().as_secs_f64(),
+        cache_used() as f64 / (1 << 20) as f64,
+        rss_kib() >> 10,
+        rss_kib().saturating_sub(rss0) >> 10,
+    );
+    if !charged.is_empty() {
+        let kib = |v: u64| v as f64 / 1024.0;
+        for (what, f) in [
+            (
+                "opened",
+                (|c: &(u64, u64, u64, String)| c.0) as fn(&_) -> u64,
+            ),
+            ("walked", |c| c.1),
+            ("read", |c| c.2),
+            ("total", |c| c.0 + c.1 + c.2),
+        ] {
+            let mut v: Vec<u64> = charged.iter().map(f).collect();
+            v.sort_unstable();
+            let max = charged.iter().max_by_key(|c| f(c)).expect("not empty");
+            println!(
+                "per package, {what}: median {:.1} KiB, 90% {:.1} KiB, max {:.1} KiB ({})",
+                kib(v[v.len() / 2]),
+                kib(v[v.len() * 9 / 10]),
+                kib(f(max)),
+                max.3
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if (4..=5).contains(&args.len()) && args[1] == "--many" {
+        let n = args[2].parse().expect("package count");
+        let budget = args.get(4).map(|b| b.parse().expect("budget in MiB"));
+        if let Err(e) = many(&args[3], n, budget) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() < 2 {
         eprintln!("usage: {} <cache dir> [package...]", args[0]);
         std::process::exit(2);
