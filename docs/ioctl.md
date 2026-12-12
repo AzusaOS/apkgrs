@@ -198,6 +198,8 @@ order:
 | `channel` | the release channel: `stable` |
 | `prefix` | the repository URL |
 | `repository` | `reachable`, `unreachable` (a download just failed: downloads fail at once for a while) or `offline` |
+| `cache_mem_used` | bytes held by open packages' caches |
+| `cache_mem_budget` | their budget, bytes (`-cache_mem`) |
 
 Later versions may add keys: look entries up by key. A daemon older than
 this request answers `ENOTTY`, which also tells a client it lacks it.
@@ -392,7 +394,7 @@ dev-lang.python.core.2.7.16.linux.amd64	dev-lang.python.core	20019	older	signed
 | `provides <path>`, `ls [-d] [<prefix>]` | path, package, octal mode, size, `current` or `older`, symlink target (when there is one) |
 | `packages [-a] [<prefix>]` | full name, name without version, size, `current` or `older`, `signed` or `unsigned` |
 | `databases` | platform, name, version, package count, `primary` or `other` |
-| `status` | key, value: `version`, `build`, `platform`, `database`, `channel`, `prefix`, `repository` |
+| `status` | key, value: `version`, `build`, `platform`, `database`, `channel`, `prefix`, `repository`, `cache_mem_used`, `cache_mem_budget` |
 
 Without `-platform`, each query covers this machine's platform, then
 `<os>.any` and `any.any`: `provides` lists their providers in that order,

@@ -39,7 +39,8 @@ fn usage() -> ! {
                          signed|unsigned\n  \
            databases:    platform, name, version, package count, primary|other\n  \
            status:       key, value (version, build, platform, database, channel,\n  \
-                         prefix, repository: reachable|unreachable|offline)\n\
+                         prefix, repository: reachable|unreachable|offline,\n  \
+                         cache_mem_used, cache_mem_budget)\n\
          \n\
          exit status: 0 found, 1 nothing found, 2 error"
     );

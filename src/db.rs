@@ -88,6 +88,10 @@ pub struct Config {
     /// Cap on what [`Config::cache_min_free`] asks for, in bytes; 0: none.
     /// The daemon keeps min(10%, 2 GiB) free by default.
     pub cache_min_free_max: u64,
+    /// Memory budget for open packages' caches, process-wide (see
+    /// [`set_cache_budget`](crate::set_cache_budget)), set when the
+    /// database opens; 0 (the default): leave the current one.
+    pub cache_budget: u64,
     fetcher: FetcherSlot,
 }
 
@@ -127,6 +131,7 @@ impl Config {
             cache_max: 0,
             cache_min_free: 0,
             cache_min_free_max: 0,
+            cache_budget: 0,
             fetcher: FetcherSlot::default(),
         }
     }
@@ -424,6 +429,9 @@ impl Db {
     /// Open the database, downloading the index first if there is no local
     /// copy yet.
     pub fn open(cfg: Config) -> Result<Db> {
+        if cfg.cache_budget > 0 {
+            crate::set_cache_budget(cfg.cache_budget);
+        }
         std::fs::create_dir_all(&cfg.path)?;
         let channel = Published::new(cfg.channel.clone());
         let net = Arc::new(Net::new(cfg.fetcher.0.clone(), cfg.offline));
@@ -640,6 +648,8 @@ impl Db {
             ("channel", self.channel().to_string()),
             ("prefix", self.shared.cfg.prefix.clone()),
             ("repository", repo.to_string()),
+            ("cache_mem_used", crate::cache_used().to_string()),
+            ("cache_mem_budget", crate::cache_budget().to_string()),
         ]
     }
 
@@ -2445,7 +2455,9 @@ mod tests {
                 "database",
                 "channel",
                 "prefix",
-                "repository"
+                "repository",
+                "cache_mem_used",
+                "cache_mem_budget"
             ]
         );
         assert_eq!(st[0].1, crate::VERSION);

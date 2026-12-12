@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Memory held by open packages (decompressed blocks, listings, hash
   tables) is bounded process-wide: 256 MiB by default, `-cache_mem <size>`
-  for the daemon, `apkg::set_cache_budget` in the library. Past it, the
+  for the daemon, `apkg::set_cache_budget` or `Config::cache_budget` in
+  the library. Past it, the
   least recently used packages give back their caches first, then are
   closed (and reopened from the local cache when next used). Touching 400
   packages now holds about 240 MiB instead of over 700 MiB and growing.
@@ -23,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `APKG_IOC_STATUS` and `apkg-ctl status`: the running daemon's version,
   build date, platform, database, channel, repository URL and whether the
-  repository is reachable, as key/value pairs. The library has
-  `apkg::BUILD_DATE` and `Db::status`.
+  repository is reachable, and the memory held by open packages against
+  its budget, as key/value pairs. The library has `apkg::BUILD_DATE` and
+  `Db::status`.
 
 - The package cache is bounded: the least recently used cached packages
   are evicted when free space on its filesystem drops below
