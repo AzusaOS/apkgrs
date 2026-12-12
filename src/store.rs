@@ -906,11 +906,36 @@ mod tests {
         );
         assert_eq!(s.pin("testing", "a.b.core"), Some("1.10"));
         assert_eq!(s.pin("latest", "a.b.core"), None);
+        // the same without building the name
+        assert_eq!(
+            s.latest_with("a.b.core", Some("1.9")).unwrap().name,
+            "a.b.core.1.9.linux.amd64"
+        );
+        assert_eq!(
+            s.latest_with("a.b.core", Some("1")).unwrap().name,
+            "a.b.core.1.10.linux.amd64"
+        );
+        assert!(s.latest_with("a.b.core", Some("1.1")).is_none());
+        assert!(s.latest_with("a.b.cor", Some("e.1")).is_none());
+        assert!(s.has_pins());
+        assert!(s.get("a.b.core.1.9").is_none());
+        // every package from a key on, in order
+        let from = |k: &str| {
+            s.packages_from(std::ops::Bound::Included(&collated_version(k)))
+                .map(|(_, p)| p.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            from("a.b.core.1.9"),
+            ["a.b.core.1.9.linux.amd64", "a.b.core.1.10.linux.amd64"]
+        );
+        assert_eq!(from("a.b.core.1.10"), ["a.b.core.1.10.linux.amd64"]);
         // a full database replaces the pin set
         let mut s = s;
         s.merge_and_save("20200103000000", vec![], PinUpdate::Replace(vec![]))
             .unwrap();
         assert_eq!(s.pins().count(), 0);
+        assert!(!s.has_pins());
         let _ = fs::remove_dir_all(&dir);
     }
 
