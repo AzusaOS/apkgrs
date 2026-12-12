@@ -68,6 +68,8 @@ Options:
 | `-no_self_update` | | don't install newer daemon builds from `azusa.apkg.core` |
 | `-load_unsigned` | | serve unsigned squashfs images from `<data>/unsigned` (dangerous: not verified) |
 | `-cache_days <n>` | `30` | hourly, delete cached packages unused for `n` days (`0` keeps everything) |
+| `-cache_max <size>` | `0` (none) | evict least recently used cached packages when the cache takes more than `size` bytes (`K`, `M`, `G`, `T` suffixes) |
+| `-min_free <pct>` | `0` (none) | evict them when free space on the cache's filesystem drops below `pct` percent |
 
 Non-root mounts need `fusermount3` (or `fusermount`). As root, if
 `<base>/.<db>-rw` exists, the package tree is mounted read-only on

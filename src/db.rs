@@ -79,6 +79,12 @@ pub struct Config {
     /// when the database opens and at each update (failures are logged,
     /// never fatal); their entries never replace the primary platform's.
     pub ldso_extra: Vec<ArchOs>,
+    /// Most disk space the package cache may take, in bytes; 0 (the
+    /// default): no bound. See [`Db::trim_cache`].
+    pub cache_max: u64,
+    /// Least free space to keep on the cache's filesystem, in percent of
+    /// its size; 0 (the default): none. See [`Db::trim_cache`].
+    pub cache_min_free: u8,
     fetcher: FetcherSlot,
 }
 
@@ -115,6 +121,8 @@ impl Config {
             offline: false,
             unsigned: None,
             ldso_extra: Vec::new(),
+            cache_max: 0,
+            cache_min_free: 0,
             fetcher: FetcherSlot::default(),
         }
     }
@@ -1462,6 +1470,28 @@ impl Db {
         }
         let sub = self.shared.subs.read_or_recover().get(&p.archos()).cloned();
         sub.is_some_and(|s| s.store.read_or_recover().get_by_hash(p.hash()).is_some())
+    }
+
+    /// Evict the least recently used cached packages until the cache meets
+    /// [`Config::cache_max`] and [`Config::cache_min_free`] (nothing to do
+    /// when both are 0). Packages used in the last minute and unsigned
+    /// images are never evicted; an evicted package open in memory is
+    /// closed first, and reads in progress finish through their open file.
+    /// Unlike [`Db::clean_cache`], this is a hard bound: it applies even
+    /// while the repository is unreachable.
+    pub fn trim_cache(&self) -> Result<crate::cache::CacheCleanup> {
+        let c = &self.shared.cfg;
+        crate::cache::trim(
+            &c.path.join(&c.name),
+            &|| self.instances(),
+            &crate::cache::Limits::new(c.cache_max, c.cache_min_free),
+        )
+    }
+
+    /// Bytes of package data this process has downloaded: the cache grew by
+    /// at most this much since it started (for when to [`Db::trim_cache`]).
+    pub fn downloaded_bytes(&self) -> u64 {
+        crate::cache::downloaded_total()
     }
 
     /// Delete cached package files not used for `max_age`.

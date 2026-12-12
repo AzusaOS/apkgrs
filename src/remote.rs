@@ -36,7 +36,6 @@ static DOWNLOADED: AtomicU64 = AtomicU64::new(0);
 
 /// Total bytes of package data this process downloaded so far: the cache
 /// grows by at most this much, which tells when to check its size again.
-#[allow(dead_code)]
 pub(crate) fn downloaded_total() -> u64 {
     DOWNLOADED.load(Ordering::Relaxed)
 }

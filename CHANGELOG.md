@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `-cache_max <size>` and `-min_free <percent>` bound the package cache:
+  the least recently used cached packages are evicted when the cache grows
+  past the size, or when free space on its filesystem drops below the
+  percentage. Checked at startup, hourly (even while the repository is
+  unreachable) and as downloads add data. Packages used in the last minute
+  and unsigned images are never evicted; both are off by default. The
+  library has `Config::cache_max`, `Config::cache_min_free`,
+  `Db::trim_cache` and `Db::downloaded_bytes`.
+
 ### Changed
 
 - Looking up `name.os.arch` for a platform the repository has no database

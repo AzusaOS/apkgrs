@@ -51,6 +51,10 @@ struct Opts {
     cache_age: Duration,
     /// Serve unsigned squashfs images from `<data>/unsigned`.
     load_unsigned: bool,
+    /// Most disk space for the package cache, in bytes (0: no bound).
+    cache_max: u64,
+    /// Least free space on the cache's filesystem, in percent (0: none).
+    min_free: u8,
 }
 
 fn usage() -> ! {
@@ -72,6 +76,11 @@ fn usage() -> ! {
            -load_unsigned    serve unsigned squashfs images from <data>/unsigned (DANGEROUS)\n  \
            -cache_days <n>   hourly (and on SIGHUP), delete cached packages unused for\n  \
                              n days, fractions allowed; 0 keeps everything (default: 30)\n  \
+           -cache_max <size> evict least recently used cached packages when the cache\n  \
+                             takes more than <size> bytes (K, M, G, T suffixes; default:\n  \
+                             0, no bound)\n  \
+           -min_free <pct>   evict them when free space on the cache's filesystem drops\n  \
+                             below <pct> percent (default: 0, never)\n  \
            -version          print version and exit",
         apkg::DEFAULT_PREFIX
     );
@@ -89,6 +98,8 @@ fn parse_args() -> Opts {
         channel: apkg::DEFAULT_CHANNEL.into(),
         self_update: true,
         cache_age: DEFAULT_CACHE_AGE,
+        cache_max: 0,
+        min_free: 0,
         load_unsigned: false,
     };
     let mut args = std::env::args().skip(1);
@@ -121,6 +132,14 @@ fn parse_args() -> Opts {
                     .unwrap_or_else(|| usage())
             }
             "load_unsigned" => o.load_unsigned = true,
+            "cache_max" => o.cache_max = parse_size(&val()).unwrap_or_else(|| usage()),
+            "min_free" => {
+                o.min_free = val()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|p| *p <= 100)
+                    .unwrap_or_else(|| usage())
+            }
             "version" | "v" => {
                 println!("apkg {} ({DATE_TAG})", apkg::VERSION);
                 std::process::exit(0)
@@ -129,6 +148,19 @@ fn parse_args() -> Opts {
         }
     }
     o
+}
+
+/// A size in bytes, with an optional K, M, G or T suffix (powers of 1024).
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, shift) = match s.char_indices().last()? {
+        (i, 'K' | 'k') => (&s[..i], 10),
+        (i, 'M' | 'm') => (&s[..i], 20),
+        (i, 'G' | 'g') => (&s[..i], 30),
+        (i, 'T' | 't') => (&s[..i], 40),
+        _ => (s, 0),
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
 /// Default data and mount locations, as the Go daemon chose them.
@@ -317,6 +349,8 @@ fn main() {
     let base = opts.base.clone().unwrap_or(base);
 
     let mut cfg = Config::new(&opts.db, &data);
+    cfg.cache_max = opts.cache_max;
+    cfg.cache_min_free = opts.min_free;
     // 32-bit binaries this machine runs find their libraries in
     // ld.so.cache too
     if let Some(compat) = cfg.archos.compat() {
@@ -410,6 +444,32 @@ fn main() {
                 }
             })
             .expect("spawn updater");
+    }
+
+    // disk: keep the cache within -cache_max / -min_free, at start and as
+    // downloads add data (hourly too, in maintenance)
+    if opts.cache_max > 0 || opts.min_free > 0 {
+        let db = db.clone();
+        let step = if opts.cache_max > 0 {
+            (opts.cache_max / 16).clamp(1 << 20, 256 << 20)
+        } else {
+            256 << 20
+        };
+        std::thread::Builder::new()
+            .name("cache-bound".into())
+            .spawn(move || {
+                let mut last = db.downloaded_bytes();
+                trim_cache(&db);
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let now = db.downloaded_bytes();
+                    if now.saturating_sub(last) >= step {
+                        last = now;
+                        trim_cache(&db);
+                    }
+                }
+            })
+            .expect("spawn cache-bound");
     }
 
     // memory: unload idle packages, always (their cache files stay)
@@ -557,7 +617,16 @@ fn self_updater(core: &Path, exe: &Path, server: &Server, state_file: &Path) {
 }
 
 /// Database update, then cache cleanup if enabled.
+/// Apply the cache's size bounds (see `Db::trim_cache`).
+fn trim_cache(db: &Db) {
+    if let Err(e) = db.trim_cache() {
+        log!("apkgdb: cache trim failed: {e}");
+    }
+}
+
 fn maintenance(db: &Db, cache_age: Duration) {
+    // a hard bound: applies even while the repository is unreachable
+    trim_cache(db);
     match db.update() {
         Ok(_) => {}
         // What the cleanup deletes could not be downloaded again: keep
@@ -1271,6 +1340,17 @@ mod tests {
                     .starts_with("installed-apkg.")
             })
             .count()
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1234"), Some(1234));
+        assert_eq!(parse_size("10K"), Some(10 << 10));
+        assert_eq!(parse_size("50G"), Some(50 << 30));
+        assert_eq!(parse_size("2t"), Some(2 << 40));
+        assert_eq!(parse_size("1x"), None);
+        assert_eq!(parse_size("G"), None);
+        assert_eq!(parse_size("99999999999T"), None);
     }
 
     #[test]

@@ -11,11 +11,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::package::{Evict, Package};
-use crate::sync::LockExt as _;
 
 // `Limits`, `trim` and `downloaded_total` are for `Db` to call (a size
 // bound in its configuration, checked hourly and as downloads add data).
@@ -100,7 +99,6 @@ pub(crate) fn prune_empty_dirs(dir: &Path) -> io::Result<bool> {
 
 /// Bounds on the size of the package cache (see [`trim`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct Limits {
     /// Most disk space the cached package files may take, in bytes
     /// (allocated blocks); 0: no bound.
@@ -116,10 +114,8 @@ pub(crate) struct Limits {
 }
 
 /// Default for [`Limits::min_idle`].
-#[allow(dead_code)]
 pub(crate) const MIN_IDLE: Duration = Duration::from_secs(60);
 
-#[allow(dead_code)]
 impl Limits {
     pub(crate) fn new(max_bytes: u64, min_free_percent: u8) -> Limits {
         Limits {
@@ -138,14 +134,12 @@ impl Limits {
 /// Bytes of package data this process downloaded so far. The cache grows
 /// by at most that: checking it against the last [`trim`] tells when the
 /// next one is due.
-#[allow(dead_code)]
 pub(crate) fn downloaded_total() -> u64 {
     crate::remote::downloaded_total()
 }
 
 /// Size and available space of the filesystem holding `path` (or its
 /// closest existing parent), when it can be measured.
-#[allow(dead_code)]
 pub(crate) fn fs_space(path: &Path) -> Option<(u64, u64)> {
     #[cfg(any(feature = "fuse", feature = "tools"))]
     {
@@ -165,7 +159,6 @@ pub(crate) fn fs_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// A cached package file.
-#[allow(dead_code)]
 struct Cached {
     path: PathBuf,
     /// Disk space it takes.
@@ -178,7 +171,6 @@ struct Cached {
 
 /// Bytes to free so that `total` bytes of cache meet `limits`, on a
 /// filesystem of `space` (size, available) if known.
-#[allow(dead_code)]
 fn excess(limits: &Limits, total: u64, space: Option<(u64, u64)>) -> u64 {
     let mut need = 0;
     if limits.max_bytes > 0 {
@@ -195,24 +187,23 @@ fn excess(limits: &Limits, total: u64, space: Option<(u64, u64)>) -> u64 {
 
 /// Evict least recently used package files below `root` (the cache of a
 /// database) until the cache meets `limits`. `packages` are the database's
-/// package instances, by hash.
+/// live package instances (as `instances` returns them).
 ///
 /// A package used within `limits.min_idle` is never evicted, and neither
 /// is an unsigned image (not a cache file). A package open in memory is
 /// closed before its file is deleted, as [`Db::clean_cache`] does: reads
 /// in progress finish through their open handle, and the next access
 /// reopens the package and downloads again, every block verified as ever.
-/// A file no package instance has is deleted with `packages` locked, so it
-/// can't be opened meanwhile. Empty directories left behind are removed.
+/// A file no package instance had is checked again right before it is
+/// deleted: a package instantiated meanwhile keeps it. Empty directories left behind are removed.
 ///
 /// Returns what was removed and what is left (`kept`, `kept_bytes`: the
 /// whole cache after trimming).
 ///
 /// [`Db::clean_cache`]: crate::Db::clean_cache
-#[allow(dead_code)]
 pub(crate) fn trim(
     root: &Path,
-    packages: &Mutex<HashMap<[u8; 32], Arc<Package>>>,
+    instances: &dyn Fn() -> Vec<Arc<Package>>,
     limits: &Limits,
 ) -> crate::Result<CacheCleanup> {
     let mut out = CacheCleanup::default();
@@ -221,10 +212,9 @@ pub(crate) fn trim(
     }
     let mut paths = Vec::new();
     package_files(root, &mut paths)?;
-    let known: HashMap<PathBuf, Arc<Package>> = packages
-        .lock_or_recover()
-        .values()
-        .map(|p| (p.local_path().to_path_buf(), p.clone()))
+    let known: HashMap<PathBuf, Arc<Package>> = instances()
+        .into_iter()
+        .map(|p| (p.local_path().to_path_buf(), p))
         .collect();
     let mut files = Vec::with_capacity(paths.len());
     let mut total = 0u64;
@@ -274,8 +264,7 @@ pub(crate) fn trim(
                 Evict::Kept | Evict::Absent => None,
             },
             None => {
-                let pkgs = packages.lock_or_recover();
-                if pkgs.values().any(|p| p.local_path() == f.path) {
+                if instances().iter().any(|p| p.local_path() == f.path) {
                     // instantiated meanwhile: left for the next round
                     None
                 } else {
@@ -367,9 +356,8 @@ mod tests {
         // c is old on disk but in use: its open attempt (failing, there is
         // no valid package there) counts as use
         assert!(pc.stat("/").is_err());
-        let map: HashMap<[u8; 32], Arc<Package>> =
-            [(*pb.hash(), pb.clone()), (*pc.hash(), pc.clone())].into();
-        let packages = Mutex::new(map);
+        let live = vec![pb.clone(), pc.clone()];
+        let packages = || live.clone();
 
         // within bounds: nothing to do
         let out = trim(r, &packages, &Limits::new(total, 0)).unwrap();
@@ -413,7 +401,8 @@ mod tests {
             crate::osarch::ArchOs::parse("linux.amd64").unwrap(),
             Arc::new(Net::new(None, true)),
         );
-        let packages = Mutex::new(HashMap::from([([7; 32], Arc::new(p))]));
+        let p = Arc::new(p);
+        let packages = || vec![p.clone()];
         let out = trim(&root.0, &packages, &Limits::new(1, 0)).unwrap();
         assert_eq!(out.removed, 0);
         assert!(img.exists());
