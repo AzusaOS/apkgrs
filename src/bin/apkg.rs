@@ -2,16 +2,17 @@
 //! (or `~/pkg/<db>` for non-root users), keeps it updated, and answers on a
 //! small HTTP control socket.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use apkg::__private::sys;
 use apkg::fuse::{Handoff, Mount, MountOptions, Server};
-use apkg::{ArchOs, Config, Db, log};
+use apkg::{ArchOs, Config, Db, SubDb, log};
 use oscall::fs::linux::MountFlags;
 use oscall::process::unix::{Limit, Resource};
 
@@ -706,6 +707,56 @@ fn run_version(bin: &Path) -> std::io::Result<String> {
 }
 
 // ---- control socket --------------------------------------------------------
+//
+// The socket listens on every interface, so anything on the network can
+// reach it. Every resource a caller can make the daemon spend is bounded:
+// threads and connections (`max_conns`), memory per request (`max_head`),
+// time per connection (`head_deadline`, `write_deadline`), UDP replies (a
+// token bucket), CPU for package lists (cached), and database downloads
+// triggered by `?sub=` (one attempt per platform per `SUB_RETRY`).
+
+/// Limits of the TCP side of the control socket.
+#[derive(Clone, Copy, Debug)]
+struct CtrlLimits {
+    /// Connections served at once; more are answered 503 and closed
+    /// without spawning a thread.
+    max_conns: usize,
+    /// Longest request line, and longest header line, in bytes.
+    max_line: usize,
+    /// Most header lines.
+    max_headers: usize,
+    /// Largest request head (request line and headers), in bytes.
+    max_head: usize,
+    /// Time allowed to receive the whole request head.
+    head_deadline: Duration,
+    /// Time allowed to send the whole response.
+    write_deadline: Duration,
+}
+
+const CTRL_LIMITS: CtrlLimits = CtrlLimits {
+    max_conns: 32,
+    max_line: 8 << 10,
+    max_headers: 64,
+    max_head: 16 << 10,
+    head_deadline: Duration::from_secs(10),
+    write_deadline: Duration::from_secs(30),
+};
+
+/// `DISCOVER` replies per second, on average, all senders together...
+const DISCOVER_RATE: f64 = 50.0;
+/// ...and how many may be sent in a burst.
+const DISCOVER_BURST: f64 = 100.0;
+
+/// A platform whose database is not loaded is loaded through `?sub=` at
+/// most once per this long, so the socket cannot be used to make the
+/// daemon send requests to the repository over and over.
+const SUB_RETRY: Duration = Duration::from_secs(600);
+
+/// Sent to connections over `max_conns`.
+const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbusy\n";
+
+/// Answers a request: `(method, target)` to `(status, body)`.
+type Handler = dyn Fn(&str, &str) -> (&'static str, String) + Send + Sync;
 
 fn listen_ctrl(db: Db, port: u16) {
     let tcp = match TcpListener::bind(("0.0.0.0", port)) {
@@ -716,35 +767,287 @@ fn listen_ctrl(db: Db, port: u16) {
         }
     };
     log!("ctrl: control socket ready");
-    {
-        let db = db.clone();
-        std::thread::Builder::new()
-            .name("ctrl".into())
-            .spawn(move || {
-                for s in tcp.incoming().flatten() {
-                    let db = db.clone();
-                    std::thread::spawn(move || {
-                        let _ = handle_http(&db, s);
-                    });
-                }
-            })
-            .expect("spawn ctrl");
-    }
+    let ctrl = Ctrl::new(db);
+    let handler: Arc<Handler> = Arc::new(move |method, target| ctrl.route(method, target));
+    std::thread::Builder::new()
+        .name("ctrl".into())
+        .spawn(move || serve_tcp(tcp, CTRL_LIMITS, Arc::default(), handler))
+        .expect("spawn ctrl");
     match UdpSocket::bind(("0.0.0.0", port)) {
         Ok(u) => {
             std::thread::Builder::new()
                 .name("ctrl-udp".into())
-                .spawn(move || {
-                    let mut buf = [0u8; 1500];
-                    while let Ok((n, addr)) = u.recv_from(&mut buf) {
-                        if &buf[..n] == b"DISCOVER" {
-                            let _ = u.send_to(format!("tcp/{port}").as_bytes(), addr);
-                        }
-                    }
-                })
+                .spawn(move || serve_udp(u, port))
                 .expect("spawn ctrl-udp");
         }
         Err(e) => log!("ctrl: failed to create udp listener: {e}"),
+    }
+}
+
+/// Answers `DISCOVER` datagrams with `tcp/<port>`, at most
+/// [`DISCOVER_RATE`] per second overall; anything else is ignored. The
+/// limit keeps the socket from being used to flood a spoofed source.
+fn serve_udp(u: UdpSocket, port: u16) {
+    let reply = format!("tcp/{port}");
+    let mut bucket = TokenBucket::new(DISCOVER_BURST, Instant::now());
+    let mut buf = [0u8; 64];
+    loop {
+        let (n, addr) = match u.recv_from(&mut buf) {
+            Ok(r) => r,
+            Err(_) => {
+                // transient (e.g. a reported ICMP error): do not spin
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        // a longer datagram is truncated to `buf`: `n` is then 64, not 8
+        if &buf[..n] != b"DISCOVER" {
+            continue;
+        }
+        if bucket.take(Instant::now(), DISCOVER_RATE, DISCOVER_BURST) {
+            let _ = u.send_to(reply.as_bytes(), addr);
+        }
+    }
+}
+
+/// Token bucket: `rate` tokens per second, holding at most `burst`.
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(burst: f64, now: Instant) -> TokenBucket {
+        TokenBucket {
+            tokens: burst,
+            last: now,
+        }
+    }
+
+    /// Takes a token if there is one at time `now`.
+    fn take(&mut self, now: Instant, rate: f64, burst: f64) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + dt * rate).min(burst);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Accepts connections on `tcp` forever, one thread each, at most
+/// `lim.max_conns` at once (`active` counts them).
+fn serve_tcp(tcp: TcpListener, lim: CtrlLimits, active: Arc<AtomicUsize>, handler: Arc<Handler>) {
+    for s in tcp.incoming() {
+        let s = match s {
+            Ok(s) => s,
+            Err(_) => {
+                // out of file descriptors and the like: let it clear
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        if active.fetch_add(1, Ordering::SeqCst) >= lim.max_conns {
+            active.fetch_sub(1, Ordering::SeqCst);
+            reject_busy(s);
+            continue;
+        }
+        let slot = ConnSlot(active.clone());
+        let handler = handler.clone();
+        // on failure the closure, and so the slot, is dropped
+        let _ = std::thread::Builder::new()
+            .name("ctrl-conn".into())
+            .spawn(move || {
+                let _slot = slot;
+                handle_conn(s, &lim, &*handler);
+            });
+    }
+}
+
+/// Holds one of the `max_conns` places until dropped.
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Answers 503 without blocking the accepting thread, and closes.
+fn reject_busy(mut s: TcpStream) {
+    if s.set_nonblocking(true).is_ok() {
+        let _ = s.write(BUSY_RESPONSE);
+    }
+}
+
+/// Why a request head was not read.
+#[derive(Debug, PartialEq, Eq)]
+enum Reject {
+    /// Request line longer than `max_line`.
+    LineTooLong,
+    /// More than `max_headers` header lines, a header line longer than
+    /// `max_line`, or a head larger than `max_head`.
+    HeadTooLarge,
+    /// `head_deadline` passed.
+    Timeout,
+    /// Closed (or failed) before sending anything.
+    Closed,
+}
+
+impl Reject {
+    /// Response to send, if any.
+    fn response(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Reject::LineTooLong => Some(("400 Bad Request", "request line too long\n")),
+            Reject::HeadTooLarge => Some((
+                "431 Request Header Fields Too Large",
+                "request header fields too large\n",
+            )),
+            Reject::Timeout => Some(("408 Request Timeout", "request timeout\n")),
+            Reject::Closed => None,
+        }
+    }
+}
+
+/// A stream whose reads can be given a timeout.
+trait TimedRead: Read {
+    fn set_read_timeout(&self, d: Duration) -> std::io::Result<()>;
+}
+
+impl TimedRead for TcpStream {
+    fn set_read_timeout(&self, d: Duration) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, Some(d))
+    }
+}
+
+/// Reads a request head (up to the empty line ending it) and returns its
+/// request line. Never holds more than `lim.max_head` bytes, and gives up
+/// at `deadline`, however slowly the bytes come. A head cut short by the
+/// end of the stream is served as far as it goes, as before these limits.
+fn read_head(
+    s: &mut impl TimedRead,
+    lim: &CtrlLimits,
+    deadline: Instant,
+) -> Result<String, Reject> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024.min(lim.max_head));
+    let mut chunk = [0u8; 1024];
+    let mut line_start = 0;
+    let mut request: Option<String> = None;
+    let mut headers = 0;
+    loop {
+        // complete lines received so far
+        while let Some(i) = buf[line_start..].iter().position(|&b| b == b'\n') {
+            let end = line_start + i;
+            let mut line = &buf[line_start..end];
+            if let [rest @ .., b'\r'] = line {
+                line = rest;
+            }
+            line_start = end + 1;
+            if line.len() > lim.max_line {
+                return Err(match request {
+                    None => Reject::LineTooLong,
+                    Some(_) => Reject::HeadTooLarge,
+                });
+            }
+            match &request {
+                None => request = Some(String::from_utf8_lossy(line).into_owned()),
+                Some(_) if line.is_empty() => return Ok(request.unwrap_or_default()),
+                Some(_) => {
+                    headers += 1;
+                    if headers > lim.max_headers {
+                        return Err(Reject::HeadTooLarge);
+                    }
+                }
+            }
+        }
+        // the line still incomplete
+        if buf.len() - line_start > lim.max_line {
+            return Err(match request {
+                None => Reject::LineTooLong,
+                Some(_) => Reject::HeadTooLarge,
+            });
+        }
+        if buf.len() >= lim.max_head {
+            return Err(Reject::HeadTooLarge);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Reject::Timeout);
+        }
+        if s.set_read_timeout(left).is_err() {
+            return Err(Reject::Closed);
+        }
+        let want = chunk.len().min(lim.max_head - buf.len());
+        match s.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return match request {
+                    Some(r) => Ok(r),
+                    None if buf.is_empty() => Err(Reject::Closed),
+                    None => Ok(String::from_utf8_lossy(&buf).into_owned()),
+                };
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(Reject::Timeout);
+            }
+            Err(_) => return Err(Reject::Closed),
+        }
+    }
+}
+
+/// Writes all of `data` before `deadline`, however slowly the peer reads.
+fn write_all_by(s: &mut TcpStream, mut data: &[u8], deadline: Instant) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        s.set_write_timeout(Some(left))?;
+        match s.write(data) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Serves one request on `s` and closes it.
+fn handle_conn(mut s: TcpStream, lim: &CtrlLimits, handler: &Handler) {
+    let deadline = Instant::now() + lim.head_deadline;
+    let (status, body, head_only) = match read_head(&mut s, lim, deadline) {
+        Ok(line) => {
+            let mut parts = line.split_whitespace();
+            let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
+            let (status, body) = handler(method, target);
+            (status, body, method == "HEAD")
+        }
+        Err(r) => match r.response() {
+            Some((status, body)) => (status, body.to_string(), false),
+            None => return,
+        },
+    };
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    if !head_only {
+        out.extend_from_slice(body.as_bytes());
+    }
+    if write_all_by(&mut s, &out, Instant::now() + lim.write_deadline).is_ok() {
+        let _ = s.shutdown(std::net::Shutdown::Write);
     }
 }
 
@@ -755,94 +1058,174 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn handle_http(db: &Db, s: TcpStream) -> std::io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut r = BufReader::new(s.try_clone()?);
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    // drain headers
-    loop {
-        let mut h = String::new();
-        if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
-            break;
-        }
-    }
-    let mut parts = line.split_whitespace();
-    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (status, body) = if method != "GET" && method != "HEAD" {
-        ("405 Method Not Allowed", "method not allowed\n".to_string())
-    } else if path == "/" {
-        (
-            "200 OK",
-            "apkg control channel\n\napkgdb: db related endpoints\n".to_string(),
-        )
-    } else if path == format!("/apkgdb/{}", db.name()) {
-        db_status(db, query)
-    } else {
-        ("404 Not Found", "404 page not found\n".to_string())
-    };
-    let mut w = s;
-    write!(
-        w,
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )?;
-    if method != "HEAD" {
-        w.write_all(body.as_bytes())?;
-    }
-    w.flush()
+/// State of the control socket's HTTP endpoints.
+struct Ctrl {
+    db: Db,
+    /// Rendered `?action=list` bodies, by platform (a bounded set).
+    lists: Mutex<HashMap<ArchOs, ListEntry>>,
+    /// When each platform not loaded was last loaded through `?sub=`.
+    sub_attempts: Mutex<Throttle<ArchOs>>,
 }
 
-fn db_status(db: &Db, query: &str) -> (&'static str, String) {
-    let sub = match query_param(query, "sub").filter(|s| !s.is_empty()) {
-        Some(s) => match ArchOs::parse(s) {
-            Some(ao) => match db.sub(ao) {
-                Ok(sub) => sub,
-                Err(e) => return ("500 Internal Server Error", format!("{e}\n")),
-            },
-            None => return ("400 Bad Request", "Bad value for sub\n".into()),
-        },
-        None => db.primary(),
-    };
-    if query_param(query, "action") == Some("list") {
-        let mut out = String::new();
-        // unsigned images first, as the Go daemon listed them
-        if sub.archos() == db.archos() {
-            for n in db.list_unsigned() {
-                out.push_str(&n);
-                out.push('\n');
+/// A rendered package list, and what it was rendered from.
+struct ListEntry {
+    version: String,
+    unsigned: Vec<String>,
+    body: String,
+}
+
+/// Allows an action on a key at most once per `every`.
+struct Throttle<K> {
+    every: Duration,
+    last: HashMap<K, Instant>,
+}
+
+impl<K: std::hash::Hash + Eq> Throttle<K> {
+    fn new(every: Duration) -> Throttle<K> {
+        Throttle {
+            every,
+            last: HashMap::new(),
+        }
+    }
+
+    /// Whether `key` may be tried at `now`; if so, the try is recorded.
+    fn try_now(&mut self, key: K, now: Instant) -> bool {
+        match self.last.get(&key) {
+            Some(t) if now.saturating_duration_since(*t) < self.every => false,
+            _ => {
+                self.last.insert(key, now);
+                true
             }
         }
-        for n in sub.list() {
-            out.push_str(&n);
-            out.push('\n');
-        }
-        return ("200 OK", out);
     }
-    let ao = sub.archos();
-    let mut out = format!(
-        "APKGDB STATUS\n\nName: {}\nOS: {}\nArch: {}\nPrefix: {}\nVersion: {}\nChannel: {}\nDaemon: apkg {} ({DATE_TAG})\n",
-        db.name(),
-        ao.os,
-        ao.arch,
-        db.config().prefix,
-        sub.version(),
-        db.channel(),
-        apkg::VERSION
-    );
-    let subs: Vec<ArchOs> = db
-        .subs()
-        .into_iter()
-        .filter(|s| *s != db.archos())
-        .collect();
-    if !subs.is_empty() {
-        out.push_str("Sub databases:\n");
-        for s in subs {
-            out.push_str(&format!("  - {s}\n"));
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Ctrl {
+    fn new(db: Db) -> Ctrl {
+        Ctrl {
+            db,
+            lists: Mutex::default(),
+            sub_attempts: Mutex::new(Throttle::new(SUB_RETRY)),
         }
     }
-    ("200 OK", out)
+
+    /// Response to `method target`.
+    fn route(&self, method: &str, target: &str) -> (&'static str, String) {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if method != "GET" && method != "HEAD" {
+            ("405 Method Not Allowed", "method not allowed\n".to_string())
+        } else if path == "/" {
+            (
+                "200 OK",
+                "apkg control channel\n\napkgdb: db related endpoints\n".to_string(),
+            )
+        } else if path.strip_prefix("/apkgdb/") == Some(self.db.name()) {
+            self.db_status(query)
+        } else {
+            ("404 Not Found", "404 page not found\n".to_string())
+        }
+    }
+
+    /// Database of platform `ao`. One not loaded yet is loaded (which may
+    /// download it) at most once per [`SUB_RETRY`] from here.
+    fn sub(&self, ao: ArchOs) -> Result<Arc<SubDb>, (&'static str, String)> {
+        let loaded = self.db.subs().contains(&ao);
+        if !loaded && !lock(&self.sub_attempts).try_now(ao, Instant::now()) {
+            return Err((
+                "503 Service Unavailable",
+                format!("{ao} database not loaded, try again later\n"),
+            ));
+        }
+        self.db
+            .sub(ao)
+            .map_err(|e| ("500 Internal Server Error", format!("{e}\n")))
+    }
+
+    fn db_status(&self, query: &str) -> (&'static str, String) {
+        let db = &self.db;
+        let sub = match query_param(query, "sub").filter(|s| !s.is_empty()) {
+            Some(s) => match ArchOs::parse(s) {
+                Some(ao) => match self.sub(ao) {
+                    Ok(sub) => sub,
+                    Err(r) => return r,
+                },
+                None => return ("400 Bad Request", "Bad value for sub\n".into()),
+            },
+            None => db.primary(),
+        };
+        if query_param(query, "action") == Some("list") {
+            return ("200 OK", self.list(&sub));
+        }
+        let ao = sub.archos();
+        let mut out = format!(
+            "APKGDB STATUS\n\nName: {}\nOS: {}\nArch: {}\nPrefix: {}\nVersion: {}\nChannel: {}\nDaemon: apkg {} ({DATE_TAG})\n",
+            db.name(),
+            ao.os,
+            ao.arch,
+            db.config().prefix,
+            sub.version(),
+            db.channel(),
+            apkg::VERSION
+        );
+        let subs: Vec<ArchOs> = db
+            .subs()
+            .into_iter()
+            .filter(|s| *s != db.archos())
+            .collect();
+        if !subs.is_empty() {
+            out.push_str("Sub databases:\n");
+            for s in subs {
+                out.push_str(&format!("  - {s}\n"));
+            }
+        }
+        ("200 OK", out)
+    }
+
+    /// The `?action=list` body of `sub`: rendered again only when its
+    /// database version or the unsigned images changed.
+    fn list(&self, sub: &SubDb) -> String {
+        let ao = sub.archos();
+        // the version is read before the list: a list newer than its
+        // recorded version is only rendered once more
+        let version = sub.version();
+        let unsigned = if ao == self.db.archos() {
+            self.db.list_unsigned()
+        } else {
+            Vec::new()
+        };
+        // held while rendering, so that concurrent misses render once
+        let mut lists = lock(&self.lists);
+        if let Some(e) = lists.get(&ao)
+            && e.version == version
+            && e.unsigned == unsigned
+        {
+            return e.body.clone();
+        }
+        let body = render_list(&unsigned, &sub.list());
+        lists.insert(
+            ao,
+            ListEntry {
+                version,
+                unsigned,
+                body: body.clone(),
+            },
+        );
+        body
+    }
+}
+
+/// One name per line: unsigned images first, as the Go daemon listed them.
+fn render_list(unsigned: &[String], names: &[String]) -> String {
+    let mut out = String::new();
+    for n in unsigned.iter().chain(names) {
+        out.push_str(n);
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
