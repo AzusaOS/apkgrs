@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/AzusaOS/apkgrs/compare/v0.0.12...v0.0.13) - 2026-12-12
+
+### Other
+
+- ioctl queries for a platform not loaded go to the network share
+- spell out a test helper's type for Rust 1.95 (MSRV)
+- network-bound requests get their own share of workers
+- vm test: fairness thresholds for the network share of workers
+- a worker waiting to read takes runnable queued requests, and is woken for them
+- a worker takes its next queued request under the lock it finishes with
+- requests that wait for the network get their own share of workers
+- remote, package: local-only mode, refusing to wait for the network
+- refuse index sections past the end of the file before allocating
+- name the generated database's package type (clippy)
+- a damaged package cache is never served, and heals
+- randomized damage to the local index
+- randomized tests of the control socket
+- randomized tests of ioctls, paging and name lookups
+- randomized tests of requests, replies and the provides section
+- Status reports the package memory budget; Config::cache_budget
+- lookups and inode resolution scale with threads
+- a lookup's slot hint is used only for the same package hash
+- lookups and inode resolution without a shared lock
+- merge into a new store, leaving the current one to its readers
+- Published (per-thread lock copies) and AppendVec (lock-free reads)
+- scaling of misses and inode resolution, 1 to 16 threads
+- Export the package memory budget; -cache_mem for the daemon
+- plainer module doc, no link to a private constant
+- --many mode, memory held while touching many packages
+- close any but the 16 most recently used packages when needed
+- charge caches, listings and hash tables to the memory budget
+- process-wide memory budget for open packages
+- vm test: run.sh says what is tested
+- vm test: cache bound (-cache_max, -min_free) and per-uid FUSE worker share
+- vm test: apkg-ctl status (version, build as apkg -version, platform, repository)
+- probe programs checked in CI
+- test the probe programs' ELF headers, and that the i386 probe returns
+- expose probe_program; probe example writes the probes and prints can_run
+- no doc link to a private constant (docs build with -D warnings)
+- readme, changelog, -threads help: the elastic FUSE worker pool
+- a queued request that fails to parse still counts as answered
+- the last idle worker never leaves
+- elastic worker pool, one reader at a time, per-uid share
+- Keep min(10%, 2 GiB) free on the cache's filesystem by default
+- APKG_IOC_STATUS and apkg-ctl status: the daemon's version and state
+- Wire the cache bound: -cache_max, -min_free, Db::trim_cache
+- lookup speed, missing platforms, memory
+- test pinned lookups, has_pins and walking from a key
+- test unsigned images listed and looked up among signed packages, and released
+- list_packages walks a few versions before searching past them, and sorts only to merge unsigned images
+- scan unsigned images at open, so no lookup ever runs before the first scan
+- no channel lock for partial names when there are no pins; bench_lookup measures scaling
+- exact names through a hash map
+- tests for missing platforms, released packages and list_packages
+- cheaper lookups and queries, bounded memory, no repeated loads of missing platforms
+- compare and build keys without allocating
+- bench_lookup, timing name lookups and index queries
+- package read and download changes
+- path walk as a while-let loop (clippy)
+- evict least recently used packages over a size bound
+- bound the package downloads in flight
+- read-locked caches, one-lock path walks, fragment located once
+- readme, changelog: control socket limits
+- answer busy connections reliably; tests for the control socket limits
+- bound connections, request size and time; rate-limit DISCOVER; cache lists; throttle ?sub= loads
+
 ### Added
 
 - Memory held by open packages (decompressed blocks, listings, hash
