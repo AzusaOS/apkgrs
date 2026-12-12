@@ -38,7 +38,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::apdb::{PackageRecord, Pin};
 use crate::collate::{Key, collated_version};
@@ -69,6 +69,8 @@ pub struct StoredPackage {
     /// sha256 of the metadata (format 3+; older indexes had one checksum
     /// over everything, metadata included).
     meta_sum: Option<[u8; 32]>,
+    /// Index in the store's `packages`.
+    pos: u32,
 }
 
 /// An open index file, read by offset.
@@ -119,7 +121,13 @@ pub struct Store {
     /// Where the provided paths are (format 4+), decoded on first use.
     prov_src: Option<Section>,
     prov: OnceLock<std::result::Result<provides::Table, String>>,
+    /// Per package (by index in `packages`), a number the database keeps
+    /// for it (its inode slot), or `NO_HINT`: made on first use.
+    hints: OnceLock<Box<[AtomicU32]>>,
 }
+
+/// No hint recorded (see [`Store::hint`]).
+const NO_HINT: u32 = u32::MAX;
 
 /// A checksummed section after the head: `count` items, `len` bytes at
 /// `off`.
@@ -334,6 +342,7 @@ impl Store {
                         meta_off,
                         meta_len: c.u32_be()?,
                         meta_sum: Some(c.take(32)?.try_into().unwrap()),
+                        pos: 0,
                     }
                 }
                 None => {
@@ -350,6 +359,7 @@ impl Store {
                         meta_off: at(&c) - r.meta.len() as u64,
                         meta_len: r.meta.len() as u32,
                         meta_sum: None,
+                        pos: 0,
                     }
                 }
             };
@@ -410,9 +420,10 @@ impl Store {
         Ok(st)
     }
 
-    fn insert(&mut self, p: StoredPackage) {
+    fn insert(&mut self, mut p: StoredPackage) {
         let key = collated_version(&p.name);
         let idx = self.packages.len();
+        p.pos = u32::try_from(idx).expect("fewer than 2^32 packages");
         self.by_hash.insert(p.hash, idx);
         self.by_name.insert(key, idx);
         self.packages.push(p);
@@ -426,6 +437,30 @@ impl Store {
     /// Exact lookup by full name.
     pub fn get(&self, name: &str) -> Option<&StoredPackage> {
         self.exact.get(name).map(|&i| &self.packages[i])
+    }
+
+    /// The number recorded for `p` (a package of this store) by
+    /// [`Store::set_hint`], if any. The database records there the inode
+    /// slot of each package, so a lookup finds it without a shared lock.
+    pub(crate) fn hint(&self, p: &StoredPackage) -> Option<u32> {
+        let h = self.hints().get(p.pos as usize)?.load(Ordering::Acquire);
+        (h != NO_HINT).then_some(h)
+    }
+
+    /// Record `value` (not `u32::MAX`) for `p`, a package of this store.
+    pub(crate) fn set_hint(&self, p: &StoredPackage, value: u32) {
+        debug_assert!(value != NO_HINT);
+        if let Some(h) = self.hints().get(p.pos as usize) {
+            h.store(value, Ordering::Release);
+        }
+    }
+
+    fn hints(&self) -> &[AtomicU32] {
+        self.hints.get_or_init(|| {
+            (0..self.packages.len())
+                .map(|_| AtomicU32::new(NO_HINT))
+                .collect()
+        })
     }
 
     /// Lookup by header hash.
@@ -643,18 +678,51 @@ impl Store {
         records: Vec<PackageRecord>,
         pins: PinUpdate,
     ) -> Result<usize> {
+        let (r, new) = self.merged(version, records, pins);
+        if let Some(new) = new {
+            *self = new;
+        }
+        r
+    }
+
+    /// [`Store::merge_and_save`] leaving this store as it is (readers may
+    /// go on with it): returns the result, and the store to use from now
+    /// on when there is one (the merged index, or an empty one when this
+    /// index turned out damaged and was deleted).
+    pub(crate) fn merged(
+        &self,
+        version: &str,
+        records: Vec<PackageRecord>,
+        pins: PinUpdate,
+    ) -> (Result<usize>, Option<Store>) {
+        match self.merge_to(version, records, pins) {
+            Ok((added, new)) => (Ok(added), Some(new)),
+            Err((e, damaged)) => {
+                let empty = damaged.then(|| {
+                    // a damaged index: start over, the next update
+                    // downloads the whole database
+                    crate::log!("apkgdb: dropping damaged index: {e}");
+                    let _ = fs::remove_file(&self.file);
+                    Store::empty(self.file.clone())
+                });
+                (Err(e), empty)
+            }
+        }
+    }
+
+    /// The work of [`Store::merged`]; an error tells whether this index is
+    /// damaged.
+    fn merge_to(
+        &self,
+        version: &str,
+        records: Vec<PackageRecord>,
+        pins: PinUpdate,
+    ) -> std::result::Result<(usize, Store), (Error, bool)> {
         // Load every existing metadata blob before the file is replaced.
         let mut all = match self.records() {
             Ok(all) => all,
-            Err(e @ Error::Integrity(_)) => {
-                // a damaged index: start over, the next update downloads
-                // the whole database
-                crate::log!("apkgdb: dropping damaged index: {e}");
-                let _ = fs::remove_file(&self.file);
-                *self = Store::empty(self.file.clone());
-                return Err(e);
-            }
-            Err(e) => return Err(e),
+            Err(e @ Error::Integrity(_)) => return Err((e, true)),
+            Err(e) => return Err((e, false)),
         };
 
         let mut name_pos: HashMap<Vec<u8>, usize> = all
@@ -664,12 +732,7 @@ impl Store {
             .collect();
         let mut ldso = match self.ldso().clone() {
             Ok(m) => m,
-            Err(e) => {
-                crate::log!("apkgdb: dropping damaged index: {e}");
-                let _ = fs::remove_file(&self.file);
-                *self = Store::empty(self.file.clone());
-                return Err(Error::Integrity(e));
-            }
+            Err(e) => return Err((Error::Integrity(e), true)),
         };
         let mut known: std::collections::HashSet<[u8; 32]> = self.by_hash.keys().copied().collect();
         let mut added = 0;
@@ -797,7 +860,7 @@ impl Store {
         }
 
         if let Some(dir) = self.file.parent() {
-            fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir).map_err(|e| (e.into(), false))?;
         }
         // The cache directory may be shared by several processes (or several
         // `Db`s in one process) updating at once: each writes its own
@@ -818,11 +881,11 @@ impl Store {
         })();
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
-            return Err(e.into());
+            return Err((e.into(), false));
         }
 
-        *self = Self::try_load(&self.file)?;
-        Ok(added)
+        let new = Self::try_load(&self.file).map_err(|e| (e, false))?;
+        Ok((added, new))
     }
 }
 
