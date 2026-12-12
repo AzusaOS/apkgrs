@@ -105,6 +105,11 @@ deleted that couldn't be downloaded again.
 * A `.os.arch` suffix (`….linux.arm64`) reaches another platform's database.
   That database is downloaded on first use.
 * `/pkg/main/ld.so.cache` is the merged loader cache of every library package.
+  When the machine runs 32-bit binaries (`linux.386` on amd64 with
+  `CONFIG_IA32_EMULATION`, `linux.arm` on arm64 with `CONFIG_COMPAT` and a
+  CPU that still has 32-bit mode), that platform's libraries are in it too,
+  for its own loader: the daemon tries running a minimal 32-bit program at
+  startup to know, and logs it.
 
 ### Queries
 

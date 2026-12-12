@@ -293,6 +293,20 @@ impl Drop for Mount {
     }
 }
 
+/// Whether this machine runs binaries of `archos` (always for its own
+/// platform). For the 32-bit platforms of [`crate::ArchOs::compat`], a minimal
+/// program is run to see: the kernel may lack 32-bit support
+/// (`CONFIG_IA32_EMULATION`, `CONFIG_COMPAT`, or `ia32_emulation=0`), and
+/// recent ARM cores can't run 32-bit code at all. `scratch` is a directory
+/// for a temporary copy of it, used only if memory files can't be executed.
+pub fn can_run(archos: crate::ArchOs, scratch: &Path) -> bool {
+    if archos == crate::ArchOs::host() {
+        return true;
+    }
+    crate::ArchOs::host().compat() == Some(archos)
+        && crate::sys::probe_program(archos.arch).is_some_and(|p| crate::sys::runs(&p, scratch))
+}
+
 /// Serves a [`Db`] on a [`Mount`].
 pub struct Server {
     db: Db,

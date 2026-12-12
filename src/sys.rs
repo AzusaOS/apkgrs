@@ -216,3 +216,98 @@ mod tests {
         assert!(!super::is_dead_mount(std::path::Path::new("/")));
     }
 }
+
+/// A minimal static 32-bit program for `arch` that exits with status 0:
+/// an ELF header, one loadable segment, and the code (`exit(0)` through
+/// the 32-bit system call entry). `None` for architectures without one.
+#[cfg(feature = "fuse")]
+pub fn probe_program(arch: crate::Arch) -> Option<Vec<u8>> {
+    use crate::Arch;
+    const VADDR: u32 = 0x10000;
+    const EHDR: usize = 52;
+    const PHDR: usize = 32;
+    let (machine, flags, code): (u16, u32, &[u8]) = match arch {
+        // xor ebx, ebx; mov eax, 1 (exit); int 0x80
+        Arch::X86 => (3, 0, &[0x31, 0xdb, 0xb8, 1, 0, 0, 0, 0xcd, 0x80]),
+        // mov r0, #0; mov r7, #1 (exit); svc #0 (EABI 5)
+        Arch::Arm => (
+            40,
+            0x0500_0000,
+            &[
+                0x00, 0x00, 0xa0, 0xe3, 0x01, 0x70, 0xa0, 0xe3, 0x00, 0x00, 0x00, 0xef,
+            ],
+        ),
+        _ => return None,
+    };
+    let size = (EHDR + PHDR + code.len()) as u32;
+    let entry = VADDR + (EHDR + PHDR) as u32;
+    let mut b = Vec::with_capacity(size as usize);
+    // e_ident: ELF, 32-bit, little-endian, version 1
+    b.extend_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    b.extend_from_slice(&machine.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes()); // version
+    b.extend_from_slice(&entry.to_le_bytes());
+    b.extend_from_slice(&(EHDR as u32).to_le_bytes()); // e_phoff
+    b.extend_from_slice(&0u32.to_le_bytes()); // e_shoff
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&(EHDR as u16).to_le_bytes());
+    b.extend_from_slice(&(PHDR as u16).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
+    b.extend_from_slice(&[0; 6]); // no section headers
+    // PT_LOAD of the whole file, read + execute
+    for v in [1, 0, VADDR, VADDR, size, size, 5, 0x1000] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(code);
+    Some(b)
+}
+
+/// Whether this machine runs `program` (exit status 0). It is run from
+/// a memory file, or if that can't be executed, from a temporary file in
+/// `dir`.
+#[cfg(feature = "fuse")]
+pub fn runs(program: &[u8], dir: &std::path::Path) -> bool {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+    const MFD_CLOEXEC: usize = 1;
+    const ENOEXEC: i32 = 8;
+    let run = |path: &std::path::Path| {
+        Command::new(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    // SAFETY: the name is NUL-terminated; the call only makes a descriptor.
+    let memfd = unsafe { syscall!(MEMFD_CREATE, c"apkg-probe".as_ptr(), MFD_CLOEXEC) };
+    if let Ok(fd) = memfd {
+        // SAFETY: the descriptor was just made and belongs to nothing else.
+        let mut f: std::fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as i32) };
+        if f.write_all(program).is_ok() {
+            let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+            match run(&path) {
+                Ok(s) => return s.success(),
+                // the kernel doesn't take that binary format
+                Err(e) if e.raw_os_error() == Some(ENOEXEC) => return false,
+                // memory files can't be executed here: try a real file
+                Err(_) => {}
+            }
+        }
+    }
+    let path = dir.join(format!(".probe.{}", std::process::id()));
+    let res = (|| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)?;
+        f.write_all(program)?;
+        drop(f);
+        run(&path)
+    })();
+    let _ = std::fs::remove_file(&path);
+    res.is_ok_and(|s| s.success())
+}

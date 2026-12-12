@@ -72,6 +72,13 @@ pub struct Config {
     /// database still opens (empty), so unsigned packages work offline:
     /// what bootstrapping a build sandbox needs.
     pub unsigned: Option<PathBuf>,
+    /// Other platforms whose libraries also go into the merged
+    /// `ld.so.cache`: on amd64, `linux.386` when the kernel runs 32-bit
+    /// binaries, so that they find their libraries (see
+    /// [`ArchOs::compat`] and `fuse::can_run`). Their databases are loaded
+    /// when the database opens and at each update (failures are logged,
+    /// never fatal); their entries never replace the primary platform's.
+    pub ldso_extra: Vec<ArchOs>,
     fetcher: FetcherSlot,
 }
 
@@ -107,6 +114,7 @@ impl Config {
             channel: DEFAULT_CHANNEL.to_string(),
             offline: false,
             unsigned: None,
+            ldso_extra: Vec::new(),
             fetcher: FetcherSlot::default(),
         }
     }
@@ -240,7 +248,21 @@ impl Db {
         };
         let primary = db.shared.cfg.archos;
         db.sub(primary)?;
+        db.load_ldso_extra();
         Ok(db)
+    }
+
+    /// Load the databases of [`Config::ldso_extra`] not loaded yet.
+    fn load_ldso_extra(&self) {
+        for &ao in &self.shared.cfg.ldso_extra {
+            if ao == self.shared.cfg.archos || self.shared.subs.read_or_recover().contains_key(&ao)
+            {
+                continue;
+            }
+            if let Err(e) = self.sub(ao) {
+                crate::log!("apkgdb: {ao} libraries unavailable for ld.so.cache: {e}");
+            }
+        }
     }
 
     /// Configuration in use.
@@ -383,6 +405,8 @@ impl Db {
     /// Check every opened database for updates. Returns true if anything
     /// changed.
     pub fn update(&self) -> Result<bool> {
+        // retry those that failed to load (offline at start)
+        self.load_ldso_extra();
         let subs: Vec<Arc<SubDb>> = self
             .shared
             .subs
@@ -523,17 +547,43 @@ impl Db {
         {
             n(LDSO_INO, 0, &[]);
         }
+        // the primary database's cache includes these platforms' libraries
+        let primary = self.shared.cfg.archos;
+        if sub.archos != primary && self.shared.cfg.ldso_extra.contains(&sub.archos) {
+            let p = self.shared.subs.read_or_recover().get(&primary).cloned();
+            if let Some(p) = p {
+                self.ldso_changed(&p);
+            }
+        }
     }
 
     fn build_ldso(&self, sub: &SubDb) -> Vec<u8> {
+        // the other platforms' libraries, from the databases loaded (a
+        // database loaded later rebuilds this)
+        let extra: Vec<Arc<SubDb>> = if sub.archos == self.shared.cfg.archos {
+            let subs = self.shared.subs.read_or_recover();
+            self.shared
+                .cfg
+                .ldso_extra
+                .iter()
+                .filter(|&&ao| ao != sub.archos)
+                .filter_map(|ao| subs.get(ao).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let store = sub.store.read_or_recover();
+        let extra_stores: Vec<_> = extra.iter().map(|s| s.store.read_or_recover()).collect();
         let unsigned = self.shared.unsigned.lock_or_recover();
-        let unsigned_entries = unsigned
-            .by_archos
-            .get(&sub.archos)
-            .into_iter()
+        let unsigned_entries = std::iter::once(sub.archos)
+            .chain(extra.iter().map(|s| s.archos))
+            .filter_map(|ao| unsigned.by_archos.get(&ao))
             .flat_map(|m| m.values().flat_map(|img| &img.ldso));
-        let uniq = newest_libs(store.ldso_entries(), unsigned_entries);
+        let uniq = newest_libs(
+            store.ldso_entries(),
+            extra_stores.iter().flat_map(|s| s.ldso_entries()),
+            unsigned_entries,
+        );
         let mut entries: Vec<&ldcache::Entry> = uniq.into_values().collect();
         ldcache::sort(&mut entries);
         crate::log!(
@@ -1446,10 +1496,12 @@ fn unversioned(full: &str) -> &str {
 /// One entry per (soname, flags), so 32-bit and 64-bit libraries of the same
 /// name both stay. Among the candidates for one, the newest package wins:
 /// targets are compared in version order (`…lz4.libs.1.11.1…` over
-/// `…lz4.libs.1.9.4…`), not byte order. A library from an unsigned image
-/// overrides every signed one.
+/// `…lz4.libs.1.9.4…`), not byte order. `extra` (other platforms' libraries,
+/// [`Config::ldso_extra`]) only fills what `signed` doesn't have. A library
+/// from an unsigned image overrides every signed one.
 fn newest_libs<'a>(
     signed: impl Iterator<Item = &'a ldcache::Entry>,
+    extra: impl Iterator<Item = &'a ldcache::Entry>,
     unsigned: impl Iterator<Item = &'a ldcache::Entry>,
 ) -> BTreeMap<(&'a str, i32), &'a ldcache::Entry> {
     fn pick<'a>(
@@ -1468,6 +1520,11 @@ fn newest_libs<'a>(
     }
     let mut libs = BTreeMap::new();
     pick(&mut libs, signed);
+    let mut more = BTreeMap::new();
+    pick(&mut more, extra);
+    for (k, v) in more {
+        libs.entry(k).or_insert(v);
+    }
     let mut over = BTreeMap::new();
     pick(&mut over, unsigned);
     libs.extend(over);
@@ -1859,7 +1916,7 @@ mod tests {
     }
 
     fn picked(signed: &[ldcache::Entry], unsigned: &[ldcache::Entry]) -> Vec<String> {
-        newest_libs(signed.iter(), unsigned.iter())
+        newest_libs(signed.iter(), [].iter(), unsigned.iter())
             .into_values()
             .map(|e| e.value.clone())
             .collect()
@@ -1888,6 +1945,37 @@ mod tests {
             let b = [lib("liba.so.1", 0x303, &new), lib("liba.so.1", 0x303, &old)];
             assert_eq!(picked(&b, &[]), want);
         }
+    }
+
+    #[test]
+    fn ldso_extra_platforms_fill_in() {
+        let host = [lib(
+            "libz.so.1",
+            0x303,
+            "sys-libs.zlib.libs.1.3.1.linux.amd64",
+        )];
+        let i386 = [
+            lib("libz.so.1", 0x003, "sys-libs.zlib.libs.1.3.1.linux.386"),
+            lib("libfoo.so.2", 0x003, "x.foo.libs.2.linux.386"),
+            // an amd64 package's own 32-bit library would win over it
+            lib("libbar.so.1", 0x003, "x.bar.libs.9.linux.386"),
+        ];
+        let host32 = [
+            host[0].clone(),
+            lib("libbar.so.1", 0x003, "x.bar.libs.1.linux.amd64"),
+        ];
+        let got: Vec<String> = newest_libs(host32.iter(), i386.iter(), [].iter())
+            .into_values()
+            .map(|e| e.value.clone())
+            .collect();
+        assert_eq!(got.len(), 4);
+        assert!(
+            got.contains(
+                &"/pkg/main/sys-libs.zlib.libs.1.3.1.linux.386/lib64/libz.so.1".to_string()
+            )
+        );
+        assert!(got.contains(&"/pkg/main/x.bar.libs.1.linux.amd64/lib64/libbar.so.1".to_string()));
+        assert!(!got.iter().any(|v| v.contains("x.bar.libs.9")));
     }
 
     #[test]

@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The merged `ld.so.cache` includes the 32-bit platform's libraries
+  (`linux.386` on amd64, `linux.arm` on arm64) when the machine runs its
+  binaries, which the daemon checks at startup by running a minimal
+  32-bit program. That database is loaded at startup and with each
+  update; `Config::ldso_extra` lists such platforms in the library.
 - `/pkg/main` can be opened (for the queries); it still cannot be listed.
 - When the repository can't be reached, downloads fail at once for 30
   seconds instead of each waiting up to 30 seconds for its connection to

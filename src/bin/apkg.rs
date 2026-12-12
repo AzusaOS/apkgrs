@@ -316,6 +316,15 @@ fn main() {
     let base = opts.base.clone().unwrap_or(base);
 
     let mut cfg = Config::new(&opts.db, &data);
+    // 32-bit binaries this machine runs find their libraries in
+    // ld.so.cache too
+    if let Some(compat) = cfg.archos.compat() {
+        let _ = std::fs::create_dir_all(&data);
+        if apkg::fuse::can_run(compat, &data) {
+            log!("apkg: this machine runs {compat} binaries: their libraries go in ld.so.cache");
+            cfg.ldso_extra.push(compat);
+        }
+    }
     if let Some(p) = &opts.prefix {
         cfg.prefix = if p.ends_with('/') {
             p.clone()

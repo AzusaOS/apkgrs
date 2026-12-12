@@ -112,6 +112,19 @@ impl ArchOs {
         Self { os, arch }
     }
 
+    /// The 32-bit platform whose binaries this one can run, when the
+    /// kernel supports it: `linux.386` for `linux.amd64`, `linux.arm` for
+    /// `linux.arm64` (32-bit ARM needs CPU support too, which recent cores
+    /// lack). Whether this machine does is for `fuse::can_run` to say.
+    pub fn compat(self) -> Option<ArchOs> {
+        let arch = match (self.os, self.arch) {
+            (Os::Linux, Arch::Amd64) => Arch::X86,
+            (Os::Linux, Arch::Arm64) => Arch::Arm,
+            _ => return None,
+        };
+        Some(ArchOs::new(self.os, arch))
+    }
+
     /// Parse `os.arch`, e.g. `linux.amd64`.
     pub fn parse(s: &str) -> Option<ArchOs> {
         let (o, a) = s.split_once('.')?;
