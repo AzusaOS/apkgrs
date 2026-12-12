@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Name lookups and inode resolution (every FUSE LOOKUP and GETATTR) no
+  longer contend on shared locks: they scale with the FUSE worker threads
+  (exact-name lookups about 14× faster at 16 threads, inode resolution
+  about 20×). A database update no longer blocks lookups while it merges
+  and writes the index: lookups use the previous index until the new one
+  is ready.
 - The FUSE server no longer stalls when requests wait for downloads:
   workers are added while all are busy (up to 64, or `-threads` if more)
   and leave after 10 s idle. One user may occupy at most 3/4 of them; their
