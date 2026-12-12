@@ -879,8 +879,7 @@ impl Opened {
         // under one read lock, without touching their reference counts
         {
             let nodes = self.nodes.read_or_recover();
-            loop {
-                let Some(d) = nodes.dirs.get(&ino) else { break };
+            while let Some(d) = nodes.dirs.get(&ino) {
                 let Some(part) = parts.next() else {
                     return Ok(ino);
                 };
