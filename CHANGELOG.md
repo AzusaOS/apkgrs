@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Parallel lookups and reads inside a package no longer serialize on
+  locks: warm `stat` and small reads scale with threads (about 6–10× at 8
+  threads), and a file's fragment block is located once.
+- At most 16 package downloads are in flight at once, however many readers
+  miss the cache: network and memory use stay bounded.
 - Control socket hardened against abusive callers: capped concurrent
   connections, bounded request size and an overall time limit per request,
   rate-limited UDP `DISCOVER` replies, cached `?action=list` bodies, and
