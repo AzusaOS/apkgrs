@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot an AzusaOS kernel in QEMU and run the apkg integration tests
 # (tests.sh) against a real FUSE mount: root and unprivileged daemons,
-# graceful restart, cache eviction, executing programs from the mount.
+# graceful restart, cache eviction and bounds, per-uid sharing of the FUSE
+# workers, executing programs from the mount.
 #
 #   tests/vm/run.sh [apkg binary]
 #
