@@ -1387,9 +1387,6 @@ impl Db {
         let cutoff = std::time::SystemTime::now()
             .checked_sub(max_idle)
             .unwrap_or(std::time::UNIX_EPOCH);
-        let cutoff_secs = cutoff
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let kept: Vec<(Arc<Package>, u64)> = self
             .shared
             .inodes
@@ -1406,7 +1403,7 @@ impl Db {
             }
             let idle = match p.last_used() {
                 Some(t) => t < cutoff,
-                None => since < cutoff_secs,
+                None => std::time::UNIX_EPOCH + Duration::from_secs(since) < cutoff,
             };
             if idle && !p.is_open() && self.findable(&p) {
                 if let Some(t) = p.last_used()
@@ -1992,18 +1989,28 @@ mod tests {
     /// A package's full name and what it provides: (path, Go mode, size).
     type ProvPkg<'a> = (&'a str, &'a [(&'a str, u64, u64)]);
 
+    /// A repository with nothing in it: every request is a 404.
+    struct Empty;
+    impl Fetcher for Empty {
+        fn get(&self, _url: &str, _range: Option<(u64, u64)>) -> Result<http::Response> {
+            Ok(http::Response::new(404, Vec::new()))
+        }
+    }
+
     fn provides_db(name: &str, pkgs: &[ProvPkg<'_>], pins: &[(&str, &str)]) -> Db {
+        provides_db_with(name, pkgs, pins, Empty)
+    }
+
+    fn provides_db_with(
+        name: &str,
+        pkgs: &[ProvPkg<'_>],
+        pins: &[(&str, &str)],
+        fetcher: impl Fetcher + 'static,
+    ) -> Db {
         use crate::apdb::{PackageRecord, Pin};
         let dir = std::env::temp_dir().join(format!("apkg-prov-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        /// A repository with nothing in it: every request is a 404.
-        struct Empty;
-        impl Fetcher for Empty {
-            fn get(&self, _url: &str, _range: Option<(u64, u64)>) -> Result<http::Response> {
-                Ok(http::Response::new(404, Vec::new()))
-            }
-        }
-        let mut cfg = Config::new("main", &dir).with_fetcher(Empty);
+        let mut cfg = Config::new("main", &dir).with_fetcher(fetcher);
         cfg.archos = H;
         cfg.channel = "stable".into();
         let recs = pkgs
@@ -2448,6 +2455,219 @@ mod tests {
             )
         );
         assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_platform_is_not_asked_again() {
+        use crate::provides::{IOC_PROVIDES, request, serve};
+        use std::sync::atomic::AtomicUsize;
+        /// 404 for everything, counting the requests about darwin.arm64,
+        /// slowly enough for concurrent lookups to overlap.
+        struct Counting(Arc<AtomicUsize>);
+        impl Fetcher for Counting {
+            fn get(&self, url: &str, _range: Option<(u64, u64)>) -> Result<http::Response> {
+                if url.contains("/darwin/arm64/") {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(http::Response::new(404, Vec::new()))
+            }
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let db = provides_db_with(
+            "missing",
+            &[("a.b.core.1.linux.amd64", &[])],
+            &[],
+            Counting(asked.clone()),
+        );
+        let name = "a.b.core.darwin.arm64";
+        // concurrent first lookups: one request
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let e = db.lookup(name).unwrap_err();
+                    assert_eq!(e.status_code(), Some(404), "{e}");
+                });
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // later lookups and queries get the same answer without asking
+        for _ in 0..100 {
+            assert_eq!(db.lookup(name).unwrap_err().status_code(), Some(404));
+        }
+        let darwin = ArchOs::parse("darwin.arm64").unwrap();
+        assert!(db.provided(darwin, "bin/ls").is_err());
+        let req = request(0, "bin/ls", "", "darwin.arm64", 256).unwrap();
+        assert_eq!(serve(&db, IOC_PROVIDES, &req, 256), Err(6));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(db.databases().len(), 1);
+        // the host's database is not affected
+        assert!(db.lookup("a.b.core").is_ok());
+        // an update tries again
+        let _ = db.update();
+        assert!(db.lookup(name).is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn idle_packages_are_released_and_come_back_with_their_inodes() {
+        let db = sample_db("release");
+        let held = db.find("sys-apps.coreutils.core.9.2.linux.amd64").unwrap();
+        let held_ino = held.start_ino();
+        let py_ino = db.find("dev-lang.python.core").unwrap().start_ino();
+        let state = db.inode_state();
+        let allocated = db.inodes_allocated();
+        assert_eq!(db.instances().len(), 2);
+        // not idle for an hour yet
+        db.unload_idle(Duration::from_secs(3600));
+        assert_eq!(db.instances().len(), 2);
+        // idle: released, except the one still held
+        db.unload_idle(Duration::ZERO);
+        let live = db.instances();
+        assert_eq!(live.len(), 1);
+        assert!(Arc::ptr_eq(&live[0], &held));
+        drop(live);
+        // made again on use, with the same inodes
+        match db.node(py_ino + 1).unwrap() {
+            Node::InPackage(p, 1) => {
+                assert_eq!(p.name(), "dev-lang.python.core.3.12.8.linux.amd64");
+                assert_eq!(p.start_ino(), py_ino);
+            }
+            n => panic!("{n:?}"),
+        }
+        assert!(
+            matches!(db.node(held_ino).unwrap(), Node::PackageLink(p) if Arc::ptr_eq(&p, &held))
+        );
+        assert_eq!(db.find("dev-lang.python.core").unwrap().start_ino(), py_ino);
+        assert_eq!(db.inode_state(), state);
+        assert_eq!(db.inodes_allocated(), allocated);
+        // past the last package: nothing
+        assert!(db.node(allocated).is_err());
+        // a graceful restart gets every range back, packages made on use
+        let db2 = sample_db("release2");
+        db2.restore_inodes(&state).unwrap();
+        assert_eq!(db2.inode_state(), state);
+        assert!(db2.instances().is_empty());
+        assert_eq!(
+            db2.find("dev-lang.python.core").unwrap().start_ino(),
+            py_ino
+        );
+        let p = db2.find("sys-apps.coreutils.core.9.2.linux.amd64").unwrap();
+        assert_eq!(p.start_ino(), held_ino);
+        assert_eq!(db2.inodes_allocated(), allocated);
+    }
+
+    /// `list_packages` as it was written first: every package from
+    /// `after` on, checked one by one.
+    fn list_packages_reference(
+        db: &Db,
+        prefix: &str,
+        after: &str,
+        all: bool,
+        limit: usize,
+    ) -> Vec<(String, bool)> {
+        use crate::collate::collated_version;
+        let sub = db.primary();
+        let store = sub.store.read_or_recover();
+        let channel = db.channel();
+        let after_key = collated_version(after);
+        let mut out = Vec::new();
+        for (_, p) in store.packages_from(std::ops::Bound::Unbounded) {
+            if !after.is_empty() && collated_version(&p.name) <= after_key {
+                continue;
+            }
+            if out.len() >= limit {
+                break;
+            }
+            if !p.name.starts_with(prefix) {
+                continue;
+            }
+            let base = unversioned(&p.name);
+            let current = resolve(&store, &channel, base, false).is_some_and(|r| r.name == p.name);
+            if all || current {
+                out.push((p.name.clone(), current));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn list_packages_walks_only_what_matches() {
+        let names = [
+            "a.b.c.1.0.linux.amd64",
+            "a.b.c.1.2.linux.amd64",
+            "a.b.c.1.10.linux.amd64",
+            "a.b.c.12.0.linux.amd64",
+            "a.b.c.2.0.linux.amd64",
+            "a.b.c-x.1.0.linux.amd64",
+            "a.b.c1.3.0.linux.amd64",
+            "a.b.cd.1.linux.amd64",
+            "a.b.libs12.1.0.linux.amd64",
+            "a.b.libs12.10.linux.amd64",
+            "a.bb.c.0.1.linux.amd64",
+            "p.q.r.007.linux.amd64",
+            "p.q.r.7.1.linux.amd64",
+            "p.q.r.7.linux.amd64",
+            "x.y",
+            "x.y.z",
+            "x.y.z.1",
+        ];
+        let pkgs: Vec<ProvPkg<'_>> = names.iter().map(|n| (*n, &[][..])).collect();
+        let db = provides_db(
+            "walk",
+            &pkgs,
+            &[("a.b.c", "1.2"), ("a.b.cd", "9"), ("p.q.r", "7")],
+        );
+        let mut prefixes = vec![String::new(), "a.b.c.1".into(), "q".into(), "zz".into()];
+        for n in names {
+            for i in 0..=n.len() {
+                prefixes.push(n[..i].to_string());
+            }
+        }
+        prefixes.sort();
+        prefixes.dedup();
+        let afters = [
+            "",
+            "a.b.c.1.2.linux.amd64",
+            "a.b.c.1.5",
+            "a.b.c1",
+            "p.q.r.7",
+            "x",
+        ];
+        for channel in ["stable", LATEST_CHANNEL] {
+            db.set_channel(channel);
+            for prefix in &prefixes {
+                for after in afters.iter().copied().chain(names) {
+                    for all in [false, true] {
+                        for limit in [1, 2, 100] {
+                            let got: Vec<(String, bool)> = db
+                                .list_packages(H, prefix, after, all, limit)
+                                .unwrap()
+                                .into_iter()
+                                .map(|p| (p.name, p.current))
+                                .collect();
+                            let want = list_packages_reference(&db, prefix, after, all, limit);
+                            assert_eq!(
+                                got, want,
+                                "{channel} prefix {prefix:?} after {after:?} all {all} limit {limit}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // pins: 1.2 for a.b.c, 7 (the latest 7.*) for p.q.r, a missing one
+        // falls back to the latest
+        db.set_channel("stable");
+        let current: Vec<String> = db
+            .list_packages(H, "", "", false, 100)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(current.contains(&"a.b.c.1.2.linux.amd64".to_string()));
+        assert!(current.contains(&"p.q.r.7.1.linux.amd64".to_string()));
+        assert!(current.contains(&"a.b.cd.1.linux.amd64".to_string()));
     }
 
     #[test]
