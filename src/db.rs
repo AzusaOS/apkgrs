@@ -3243,7 +3243,9 @@ mod tests {
         const X: u64 = 0o755;
         const L: u64 = (1 << 27) | 0o777;
         let mut rng = Rng::new(seed);
-        let mut pkgs: Vec<(String, Vec<(String, u64, u64)>)> = Vec::new();
+        // full name, and what it provides: (path, Go mode, size)
+        type Owned = (String, Vec<(String, u64, u64)>);
+        let mut pkgs: Vec<Owned> = Vec::new();
         let mut pins: Vec<(String, String)> = Vec::new();
         for i in 0..40 {
             let base = format!(
