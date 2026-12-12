@@ -10,8 +10,11 @@
 //!
 //! 1. the block caches of the least recently used packages, coldest first
 //!    (they are read again from the local cache file when needed);
-//! 2. if that is not enough, packages not used for a couple of seconds are
-//!    closed entirely, as [`Db::unload_idle`](crate::Db::unload_idle) does:
+//! 2. if that is not enough, packages are closed entirely, coldest first,
+//!    as [`Db::unload_idle`](crate::Db::unload_idle) does (but the
+//!    [`KEEP_OPEN`] most recently used, unless idle for a couple of
+//!    seconds, so that the packages in active use are not closed and
+//!    reopened in a loop):
 //!    their tables are reloaded from the local cache file on next use, with
 //!    the same inode numbers.
 //!
@@ -25,6 +28,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::sync::LockExt as _;
+
+/// Most recently used packages that reclaiming closes only once idle for a
+/// couple of seconds (it closes the others whatever their last use).
+const KEEP_OPEN: usize = 16;
 
 /// Default budget: 256 MiB.
 pub const DEFAULT_CACHE_BUDGET: u64 = 256 << 20;
@@ -47,7 +54,7 @@ static CLOCK: AtomicU64 = AtomicU64::new(1);
 /// Set the memory budget for open packages, in bytes, for the whole
 /// process: block caches, decoded tables and listings of every open
 /// package together. Past it, the least recently used packages give up
-/// their caches, then packages idle for a few seconds are closed (and
+/// their caches, then the least recently used packages are closed (and
 /// reopened from the local cache when next used). The default is
 /// [`DEFAULT_CACHE_BUDGET`] (256 MiB). A budget smaller than what the
 /// packages in active use need makes them re-read and decompress blocks
@@ -127,7 +134,8 @@ pub(crate) trait Reclaim: Send + Sync {
     /// released. Must not wait long for locks.
     fn shrink(&self, want: usize) -> usize;
     /// Close entirely if not used since `before` (seconds since the Unix
-    /// epoch); returns whether it was closed. Must not wait long for locks.
+    /// epoch; `u64::MAX`: whenever used); returns whether it was closed.
+    /// Must not wait long for locks.
     fn close_if_idle(&self, before: u64) -> bool;
 }
 
@@ -177,7 +185,8 @@ pub(crate) fn maybe_reclaim() {
 
 /// Reclaim from `victims` (with their stamps) while `over()` (bytes over
 /// the target) is not 0: block caches first, coldest first, then closing
-/// those idle since before `before` (seconds since the Unix epoch).
+/// them, but the [`KEEP_OPEN`] hottest only if idle since before `before`
+/// (seconds since the Unix epoch).
 fn reclaim_from(victims: &mut [(u64, Arc<dyn Reclaim>)], over: impl Fn() -> usize, before: u64) {
     victims.sort_by_key(|v| v.0);
     for (_, v) in victims.iter() {
@@ -187,11 +196,12 @@ fn reclaim_from(victims: &mut [(u64, Arc<dyn Reclaim>)], over: impl Fn() -> usiz
         }
         v.shrink(want);
     }
-    for (_, v) in victims.iter() {
+    let hot = victims.len().saturating_sub(KEEP_OPEN);
+    for (i, (_, v)) in victims.iter().enumerate() {
         if over() == 0 {
             return;
         }
-        v.close_if_idle(before);
+        v.close_if_idle(if i < hot { u64::MAX } else { before });
     }
 }
 
@@ -214,8 +224,8 @@ pub(crate) fn reclaim() {
             .collect()
     };
     let over = || USED.load(Ordering::Relaxed).saturating_sub(target);
-    // used in this second or the previous one: not closed, so that the
-    // packages in active use don't get closed and reopened in a loop
+    // the hottest packages are closed only when not used in this second or
+    // the previous one
     reclaim_from(&mut victims, over, now_secs().saturating_sub(1));
     LAST_RECLAIM.store(now_secs(), Ordering::Relaxed);
     let used = USED.load(Ordering::Relaxed);
@@ -276,12 +286,13 @@ pub(crate) mod tests {
             n
         }
         fn close_if_idle(&self, before: u64) -> bool {
-            assert_eq!(before, 42);
-            if self.idle {
+            assert!(before == 42 || before == u64::MAX);
+            let close = self.idle || before == u64::MAX;
+            if close {
                 self.closed.store(true, Ordering::Relaxed);
                 *self.held.lock_or_recover() = 0;
             }
-            self.idle
+            close
         }
     }
 
@@ -318,6 +329,34 @@ pub(crate) mod tests {
         assert!(!fakes[0].closed.load(Ordering::Relaxed));
         let held: Vec<usize> = fakes.iter().map(|f| *f.held.lock_or_recover()).collect();
         assert_eq!(held, [500, 0, 450]);
+    }
+
+    #[test]
+    fn the_hottest_stay_open_unless_idle() {
+        let fakes: Vec<Arc<Fake>> = (0..KEEP_OPEN as u64 + 4)
+            .map(|i| {
+                Arc::new(Fake {
+                    stamp: i,
+                    held: Mutex::new(1000),
+                    idle: false,
+                    closed: Default::default(),
+                })
+            })
+            .collect();
+        let mut victims: Vec<(u64, Arc<dyn Reclaim>)> = fakes
+            .iter()
+            .rev()
+            .map(|f| (f.stamp, f.clone() as Arc<dyn Reclaim>))
+            .collect();
+        // more than everything: the 4 coldest are closed, the others not
+        // (they are in use)
+        reclaim_from(&mut victims, || usize::MAX, 42);
+        let closed: Vec<bool> = fakes
+            .iter()
+            .map(|f| f.closed.load(Ordering::Relaxed))
+            .collect();
+        assert!(closed[..4].iter().all(|&c| c), "{closed:?}");
+        assert!(closed[4..].iter().all(|&c| !c), "{closed:?}");
     }
 
     #[test]
