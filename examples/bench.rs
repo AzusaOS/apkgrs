@@ -10,6 +10,7 @@
 //! on the same `Db`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use apkg::{Config, Db, FileKind, Package};
@@ -221,36 +222,107 @@ fn bench(dir: &str, name: &str) -> apkg::Result<()> {
         }
     }
 
-    // N threads reading different files of the same package
-    let set: Vec<String> = tree.files.iter().take(32).map(|(p, _)| p.clone()).collect();
+    // N threads reading the same package, cold: the work is split in
+    // 1 MiB units handed out in order (so a big file doesn't end up on one
+    // thread), every unit read in 128 KiB reads
+    let set: Vec<(String, u64)> = tree.files.iter().take(32).cloned().collect();
+    let units: Vec<(&str, u64)> = set
+        .iter()
+        .flat_map(|(p, size)| (0..size.div_ceil(1 << 20)).map(move |u| (p.as_str(), u << 20)))
+        .collect();
     for threads in [1usize, 4, 8] {
         let p = fresh(dir, name);
+        let next = AtomicUsize::new(0);
         let start = Instant::now();
-        let bytes: u64 = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads)
-                .map(|i| {
-                    let p = &p;
-                    let set = &set;
-                    s.spawn(move || {
-                        let mut b = 0;
-                        for f in set.iter().skip(i).step_by(threads) {
-                            b += read_all(p, f, 128 << 10).expect("read");
-                        }
-                        b
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        let bytes: u64 = par(threads, || {
+            let mut buf = vec![0u8; 128 << 10];
+            let mut b = 0;
+            while let Some(&(f, off)) = units.get(next.fetch_add(1, Ordering::Relaxed)) {
+                for k in 0..8 {
+                    b += p.read_at(f, off + k * (128 << 10), &mut buf).expect("read") as u64;
+                }
+            }
+            b
         });
         let t = start.elapsed().as_secs_f64();
         println!(
-            "{threads} thread(s), {} largest files, 128K reads: {:.1} MiB/s ({:.3}s)",
+            "{threads} thread(s), {} largest files in 1M units, 128K reads (cold): {:.1} MiB/s ({:.3}s)",
             set.len(),
             mbs(bytes, t),
             t
         );
     }
+
+    // N threads, warm: stat of every path, and reads of the start of 100
+    // small files (what many processes looking up and opening the same
+    // files look like)
+    let paths: Vec<String> = tree.files.iter().map(|f| f.0.clone()).collect();
+    let hot: Vec<&str> = {
+        let mut total = 0;
+        tree.files
+            .iter()
+            .rev()
+            .take_while(|f| {
+                total += f.1;
+                total < 2 << 20
+            })
+            .take(100)
+            .map(|f| f.0.as_str())
+            .collect()
+    };
+    let p = fresh(dir, name);
+    for f in &hot {
+        read_all(&p, f, 64 << 10)?;
+    }
+    for threads in [1usize, 4, 8] {
+        let rounds = 20;
+        let start = Instant::now();
+        par(threads, || {
+            for _ in 0..rounds {
+                for path in &paths {
+                    p.stat(path).expect("stat");
+                }
+            }
+            0
+        });
+        let t = start.elapsed().as_secs_f64();
+        let n = threads * rounds * paths.len();
+        println!(
+            "{threads} thread(s), stat every file (warm): {:.2} M/s ({:.3}s)",
+            n as f64 / t / 1e6,
+            t
+        );
+    }
+    for threads in [1usize, 4, 8] {
+        let rounds = 200;
+        let start = Instant::now();
+        par(threads, || {
+            let mut buf = vec![0u8; 4096];
+            for _ in 0..rounds {
+                for f in &hot {
+                    p.read_at(f, 0, &mut buf).expect("read");
+                }
+            }
+            0
+        });
+        let t = start.elapsed().as_secs_f64();
+        let n = threads * rounds * hot.len();
+        println!(
+            "{threads} thread(s), 4K reads of {} small cached files (warm): {:.2} M/s ({:.3}s)",
+            hot.len(),
+            n as f64 / t / 1e6,
+            t
+        );
+    }
     Ok(())
+}
+
+/// Run `f` on `threads` threads, returning the sum of their results.
+fn par(threads: usize, f: impl Fn() -> u64 + Sync) -> u64 {
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads).map(|_| s.spawn(&f)).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    })
 }
 
 fn main() {

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fstool::block::BlockDevice;
@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::http::Net;
 use crate::json::Value;
 use crate::remote::RemoteFile;
-use crate::sync::LockExt as _;
+use crate::sync::{LockExt as _, RwLockExt as _};
 
 /// How long a failed download is remembered before retrying.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
@@ -270,11 +270,15 @@ struct Nodes {
 /// Decoded file inodes kept per package (block lists: 4 bytes a block).
 const CACHED_FILES: usize = 256;
 
-/// Bounded LRU map of shared values. Eviction scans for the oldest entry:
-/// fine for the few hundred entries these hold.
+/// Bounded, approximately LRU map of shared values, meant to sit in a
+/// `RwLock`: lookups need only the read lock, so parallel readers of
+/// cached entries don't serialize. The clock ticks on each insertion (a
+/// miss), and a lookup stamps its entry with the current tick: entries
+/// used since the last miss tie, which is all eviction needs. Eviction
+/// scans for the oldest entry: fine for the few hundred entries these hold.
 struct Lru<K, V> {
-    map: HashMap<K, (u64, Arc<V>)>,
-    tick: u64,
+    map: HashMap<K, (AtomicU64, Arc<V>)>,
+    tick: AtomicU64,
     cap: usize,
 }
 
@@ -282,18 +286,24 @@ impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
     fn new(cap: usize) -> Lru<K, V> {
         Lru {
             map: HashMap::new(),
-            tick: 0,
+            tick: AtomicU64::new(0),
             cap,
         }
     }
 
-    fn get(&mut self, k: K) -> Option<Arc<V>> {
-        self.tick += 1;
-        let tick = self.tick;
-        self.map.get_mut(&k).map(|e| {
-            e.0 = tick;
-            e.1.clone()
-        })
+    /// Run `f` on the entry for `k`, marking it used.
+    fn with<R>(&self, k: K, f: impl FnOnce(&Arc<V>) -> R) -> Option<R> {
+        let (stamp, v) = self.map.get(&k)?;
+        let now = self.tick.load(Ordering::Relaxed);
+        // written only when it changes: hot entries stay shared in caches
+        if stamp.load(Ordering::Relaxed) != now {
+            stamp.store(now, Ordering::Relaxed);
+        }
+        Some(f(v))
+    }
+
+    fn get(&self, k: K) -> Option<Arc<V>> {
+        self.with(k, Arc::clone)
     }
 
     /// Cache `v` for `k` (or return the one another thread cached
@@ -303,14 +313,21 @@ impl<K: std::hash::Hash + Eq + Copy, V> Lru<K, V> {
             return v;
         }
         while self.map.len() >= self.cap.max(1) {
-            let Some(old) = self.map.iter().min_by_key(|e| e.1.0).map(|e| *e.0) else {
+            let Some(old) = self
+                .map
+                .iter()
+                .min_by_key(|e| e.1.0.load(Ordering::Relaxed))
+                .map(|e| *e.0)
+            else {
                 break;
             };
             // a user of the value keeps its own reference until it is done
             self.map.remove(&old);
         }
+        let tick = *self.tick.get_mut() + 1;
+        *self.tick.get_mut() = tick;
         let v = Arc::new(v);
-        self.map.insert(k, (self.tick, v.clone()));
+        self.map.insert(k, (AtomicU64::new(tick), v.clone()));
         v
     }
 
@@ -324,9 +341,10 @@ struct Opened {
     image: Image,
     /// squashfs inode number of the root directory
     root_n: u32,
-    nodes: Mutex<Nodes>,
+    /// Read-mostly: filled as directories are listed.
+    nodes: RwLock<Nodes>,
     /// Decoded regular file inodes, by local inode number.
-    files: Mutex<Lru<u32, meta::File>>,
+    files: RwLock<Lru<u32, meta::File>>,
     meta: meta::Meta,
 }
 
@@ -368,7 +386,9 @@ pub struct Package {
     fill_backoff: Mutex<(Option<Instant>, Duration)>,
     /// A local unsigned squashfs image at `local` (see `Config::unsigned`).
     unsigned: bool,
-    state: Mutex<State>,
+    /// Read-locked by every access (to clone the opened package), written
+    /// only to open, unload or evict it.
+    state: RwLock<State>,
 }
 
 impl std::fmt::Debug for Package {
@@ -449,7 +469,7 @@ impl Package {
             complete: AtomicBool::new(false),
             fill_backoff: Mutex::new((None, FILL_RETRY_MIN)),
             unsigned: false,
-            state: Mutex::new(State::Closed),
+            state: RwLock::new(State::Closed),
         }
     }
 
@@ -535,7 +555,7 @@ impl Package {
 
     /// Whether the package image is currently open in this process.
     pub fn is_open(&self) -> bool {
-        matches!(*self.state.lock_or_recover(), State::Open(_))
+        matches!(*self.state.read_or_recover(), State::Open(_))
     }
 
     /// Unload the package from memory if it was not used since `cutoff`:
@@ -543,14 +563,14 @@ impl Package {
     /// cache file stays, and the next access reopens it from disk (inode
     /// numbers are unchanged). Returns whether it was unloaded.
     pub(crate) fn unload_if_idle(&self, cutoff: SystemTime) -> bool {
-        let mut st = self.state.lock_or_recover();
+        let mut st = self.state.write_or_recover();
         if !matches!(*st, State::Open(_)) || self.last_used().is_some_and(|t| t >= cutoff) {
             return false;
         }
         // a read in progress keeps its own reference until it is done;
         // the caches (decompressed blocks) go now regardless
         if let State::Open(o) = &*st {
-            o.files.lock_or_recover().clear();
+            o.files.write_or_recover().clear();
             o.meta.clear();
         }
         *st = State::Closed;
@@ -575,7 +595,7 @@ impl Package {
         {
             return Ok(None);
         }
-        let o = match &*self.state.lock_or_recover() {
+        let o = match &*self.state.read_or_recover() {
             State::Open(o) => o.clone(),
             _ => return Ok(None),
         };
@@ -613,7 +633,7 @@ impl Package {
             // not a cache file: never deleted
             return Ok(Evict::Absent);
         }
-        let mut st = self.state.lock_or_recover();
+        let mut st = self.state.write_or_recover();
         if let Some(t) = self.last_used()
             && t >= cutoff
         {
@@ -639,7 +659,7 @@ impl Package {
             Err(e) => return Err(e.into()),
         };
         if let State::Open(o) = &*st {
-            o.files.lock_or_recover().clear();
+            o.files.write_or_recover().clear();
             o.meta.clear();
         }
         *st = State::Closed;
@@ -650,8 +670,15 @@ impl Package {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_secs().max(1));
-        self.last_used.store(now, Ordering::Relaxed);
-        let mut st = self.state.lock_or_recover();
+        // written once a second at most: a store on every access would
+        // bounce the cache line between parallel readers
+        if self.last_used.load(Ordering::Relaxed) != now {
+            self.last_used.store(now, Ordering::Relaxed);
+        }
+        if let State::Open(o) = &*self.state.read_or_recover() {
+            return Ok(o.clone());
+        }
+        let mut st = self.state.write_or_recover();
         match &*st {
             State::Open(o) => return Ok(o.clone()),
             State::Failed(when, msg) if when.elapsed() < RETRY_AFTER => {
@@ -706,8 +733,8 @@ impl Package {
         Ok(Opened {
             image,
             root_n: root.number,
-            nodes: Mutex::new(nodes),
-            files: Mutex::new(Lru::new(CACHED_FILES)),
+            nodes: RwLock::new(nodes),
+            files: RwLock::new(Lru::new(CACHED_FILES)),
             meta,
         })
     }
@@ -809,7 +836,7 @@ impl Opened {
     }
 
     fn path_of(&self, ino: u32) -> Result<String> {
-        if let Some(p) = self.nodes.lock_or_recover().paths.get(&ino) {
+        if let Some(p) = self.nodes.read_or_recover().paths.get(&ino) {
             return Ok(p.clone());
         }
         self.discover(ino)
@@ -835,7 +862,7 @@ impl Opened {
 
     fn path_of_known(&self, ino: u32) -> Result<String> {
         self.nodes
-            .lock_or_recover()
+            .read_or_recover()
             .paths
             .get(&ino)
             .cloned()
@@ -846,8 +873,26 @@ impl Opened {
     /// directory listings. `.` and empty components are skipped; like the
     /// squashfs path walk, `..` and symlinks are not interpreted.
     fn ino_of_path(&self, path: &str) -> Result<u32> {
+        let mut parts = path.split('/').filter(|s| !s.is_empty() && *s != ".");
         let mut ino = 1;
-        for part in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        // the directories on the way are usually listed already: walk them
+        // under one read lock, without touching their reference counts
+        {
+            let nodes = self.nodes.read_or_recover();
+            loop {
+                let Some(d) = nodes.dirs.get(&ino) else { break };
+                let Some(part) = parts.next() else {
+                    return Ok(ino);
+                };
+                ino = d.find(part).ok_or(Error::NotFound)?.ino;
+            }
+        }
+        // `ino` is not listed yet: list it (and what follows) the slow way
+        let Some(first) = parts.next() else {
+            return Ok(ino);
+        };
+        ino = self.dir(ino)?.find(first).ok_or(Error::NotFound)?.ino;
+        for part in parts {
             ino = self.dir(ino)?.find(part).ok_or(Error::NotFound)?.ino;
         }
         Ok(ino)
@@ -855,12 +900,12 @@ impl Opened {
 
     /// squashfs inode reference of node `ino`.
     fn inode_ref(&self, ino: u32) -> Result<u64> {
-        if let Some(r) = self.nodes.lock_or_recover().refs.get(&ino) {
+        if let Some(r) = self.nodes.read_or_recover().refs.get(&ino) {
             return Ok(*r);
         }
         // never listed: find it (listing every directory on the way)
         self.discover(ino)?;
-        let r = self.nodes.lock_or_recover().refs.get(&ino).copied();
+        let r = self.nodes.read_or_recover().refs.get(&ino).copied();
         r.ok_or(Error::NotFound)
     }
 
@@ -877,12 +922,12 @@ impl Opened {
             mtime: i.mtime,
             size: i.size,
         };
-        self.nodes.lock_or_recover().attrs.insert(ino, a.clone());
+        self.nodes.write_or_recover().attrs.insert(ino, a.clone());
         Ok((a, i))
     }
 
     fn node_attr(&self, ino: u32) -> Result<Attr> {
-        if let Some(a) = self.nodes.lock_or_recover().attrs.get(&ino) {
+        if let Some(a) = self.nodes.read_or_recover().attrs.get(&ino) {
             return Ok(a.clone());
         }
         Ok(self.inode(ino)?.0)
@@ -894,7 +939,7 @@ impl Opened {
 
     /// Listing of directory node `ino`, cached with its name index.
     fn dir(&self, ino: u32) -> Result<Arc<Dir>> {
-        if let Some(d) = self.nodes.lock_or_recover().dirs.get(&ino) {
+        if let Some(d) = self.nodes.read_or_recover().dirs.get(&ino) {
             return Ok(d.clone());
         }
         let p = self.path_of(ino)?;
@@ -914,7 +959,7 @@ impl Opened {
             })
             .collect();
         let dir = Arc::new(Dir::new(list));
-        let mut nodes = self.nodes.lock_or_recover();
+        let mut nodes = self.nodes.write_or_recover();
         for (e, (ino, r)) in dir.list.iter().zip(refs) {
             nodes.refs.entry(ino).or_insert(r);
             nodes.paths.entry(ino).or_insert_with(|| {
@@ -942,13 +987,13 @@ impl Opened {
 
     /// Read from file node `ino`.
     fn read(&self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let cached = self.files.lock_or_recover().get(ino);
+        let cached = self.files.read_or_recover().get(ino);
         let f = match cached {
             Some(f) => f,
             None => {
                 let r = self.inode_ref(ino)?;
                 let f = self.meta.file(&self.image, r)?;
-                self.files.lock_or_recover().insert(ino, f)
+                self.files.write_or_recover().insert(ino, f)
             }
         };
         self.meta.read(&self.image, &f, offset, buf)
@@ -969,9 +1014,9 @@ impl Opened {
 /// superblock. Results are the same as `Squashfs::list_path`,
 /// `inode_meta`, `read_symlink` and file reads (the tests compare them).
 mod meta {
-    use super::{Image, Lru, Mutex};
+    use super::{Image, Lru, RwLock};
     use crate::error::{Error, Result};
-    use crate::sync::LockExt as _;
+    use crate::sync::RwLockExt as _;
     use fstool::compression::Algo;
     use fstool::fs::EntryKind;
     use fstool::fs::squashfs::{Compression, Superblock};
@@ -1063,8 +1108,9 @@ mod meta {
         blocks: Vec<u32>,
         /// Image offset of each block.
         offsets: Vec<u64>,
-        /// (fragment index, offset in the fragment block) of the tail.
-        fragment: Option<(u32, u32)>,
+        /// Where the tail is: (image offset and size word of its fragment
+        /// block, offset in that block), looked up once when decoded.
+        fragment: Option<(u64, u32, u32)>,
     }
 
     struct Block {
@@ -1085,9 +1131,9 @@ mod meta {
         pub root_ref: u64,
         ids: OnceLock<Vec<u32>>,
         /// Metadata blocks by absolute offset.
-        metablocks: Mutex<Lru<u64, Block>>,
+        metablocks: RwLock<Lru<u64, Block>>,
         /// Decompressed data and fragment blocks by absolute offset.
-        data: Mutex<Lru<u64, Vec<u8>>>,
+        data: RwLock<Lru<u64, Vec<u8>>>,
     }
 
     /// Read position in a metadata table.
@@ -1123,31 +1169,31 @@ mod meta {
                 fragment_count: sb.fragment_count,
                 root_ref: sb.root_inode,
                 ids: OnceLock::new(),
-                metablocks: Mutex::new(Lru::new(CACHED_METABLOCKS)),
-                data: Mutex::new(Lru::new(blocks)),
+                metablocks: RwLock::new(Lru::new(CACHED_METABLOCKS)),
+                data: RwLock::new(Lru::new(blocks)),
             }
         }
 
         /// Bound the caches to `meta` metadata and `data` data blocks.
         #[cfg(test)]
         pub fn set_caps(&self, meta: usize, data: usize) {
-            self.metablocks.lock_or_recover().cap = meta;
-            self.data.lock_or_recover().cap = data;
+            self.metablocks.write_or_recover().cap = meta;
+            self.data.write_or_recover().cap = data;
         }
 
         /// Number of cached metadata and data blocks.
         #[cfg(test)]
         pub fn cached(&self) -> (usize, usize) {
             (
-                self.metablocks.lock_or_recover().map.len(),
-                self.data.lock_or_recover().map.len(),
+                self.metablocks.read_or_recover().map.len(),
+                self.data.read_or_recover().map.len(),
             )
         }
 
         /// Drop the cached blocks.
         pub fn clear(&self) {
-            self.metablocks.lock_or_recover().clear();
-            self.data.lock_or_recover().clear();
+            self.metablocks.write_or_recover().clear();
+            self.data.write_or_recover().clear();
         }
 
         fn decompress(&self, raw: Vec<u8>, compressed: bool, max: usize) -> Result<Vec<u8>> {
@@ -1159,7 +1205,7 @@ mod meta {
         }
 
         fn metablock(&self, img: &Image, at: u64) -> Result<Arc<Block>> {
-            if let Some(b) = self.metablocks.lock_or_recover().get(at) {
+            if let Some(b) = self.metablocks.read_or_recover().get(at) {
                 return Ok(b);
             }
             let mut hdr = [0u8; 2];
@@ -1179,28 +1225,41 @@ mod meta {
                 data,
                 on_disk: 2 + len as u64,
             };
-            Ok(self.metablocks.lock_or_recover().insert(at, b))
+            Ok(self.metablocks.write_or_recover().insert(at, b))
         }
 
         /// Read `n` bytes at `c`, advancing it across blocks.
         fn take(&self, img: &Image, c: &mut Cursor, n: usize) -> Result<Vec<u8>> {
             let mut out = Vec::with_capacity(n.min(1 << 16));
             while out.len() < n {
-                let b = self.metablock(img, c.block)?;
-                if c.off > b.data.len() {
-                    return Err(bad("metadata offset past its block"));
+                // copy from a cached block under the read lock (no
+                // reference count to bounce between parallel readers),
+                // else load it
+                let step = |b: &Arc<Block>, out: &mut Vec<u8>, c: &mut Cursor| {
+                    if c.off > b.data.len() {
+                        return Err(bad("metadata offset past its block"));
+                    }
+                    if c.off == b.data.len() {
+                        c.block = c
+                            .block
+                            .checked_add(b.on_disk)
+                            .ok_or_else(|| bad("metadata offset overflow"))?;
+                        c.off = 0;
+                        return Ok(());
+                    }
+                    let k = (n - out.len()).min(b.data.len() - c.off);
+                    out.extend_from_slice(&b.data[c.off..c.off + k]);
+                    c.off += k;
+                    Ok(())
+                };
+                let cached = self
+                    .metablocks
+                    .read_or_recover()
+                    .with(c.block, |b| step(b, &mut out, c));
+                match cached {
+                    Some(r) => r?,
+                    None => step(&self.metablock(img, c.block)?, &mut out, c)?,
                 }
-                if c.off == b.data.len() {
-                    c.block = c
-                        .block
-                        .checked_add(b.on_disk)
-                        .ok_or_else(|| bad("metadata offset overflow"))?;
-                    c.off = 0;
-                    continue;
-                }
-                let k = (n - out.len()).min(b.data.len() - c.off);
-                out.extend_from_slice(&b.data[c.off..c.off + k]);
-                c.off += k;
             }
             Ok(out)
         }
@@ -1356,7 +1415,13 @@ mod meta {
                 _ => return Err(Error::Invalid("not a regular file".into())),
             };
             let bs = u64::from(self.block_size);
-            let fragment = (frag != u32::MAX).then_some((frag, frag_off));
+            let fragment = match frag {
+                u32::MAX => None,
+                _ => {
+                    let (at, word) = self.fragment(img, frag)?;
+                    Some((at, word, frag_off))
+                }
+            };
             let n = if fragment.is_some() {
                 size / bs
             } else {
@@ -1384,7 +1449,7 @@ mod meta {
 
         /// A decompressed data or fragment block, cached.
         fn data_block(&self, img: &Image, at: u64, word: u32) -> Result<Arc<Vec<u8>>> {
-            if let Some(b) = self.data.lock_or_recover().get(at) {
+            if let Some(b) = self.data.read_or_recover().get(at) {
                 return Ok(b);
             }
             let len = word & 0x00ff_ffff;
@@ -1394,11 +1459,31 @@ mod meta {
             let mut raw = vec![0u8; len as usize];
             read_exact(img, at, &mut raw)?;
             let data = self.decompress(raw, word & UNCOMPRESSED == 0, self.block_size as usize)?;
-            Ok(self.data.lock_or_recover().insert(at, data))
+            Ok(self.data.write_or_recover().insert(at, data))
         }
 
-        /// The fragment block holding the tail of a file.
-        fn fragment(&self, img: &Image, idx: u32) -> Result<Arc<Vec<u8>>> {
+        /// Run `f` on the decompressed data or fragment block at `at`:
+        /// under the cache's read lock when it is cached, else once loaded.
+        fn with_block<R>(
+            &self,
+            img: &Image,
+            at: u64,
+            word: u32,
+            f: impl FnOnce(&[u8]) -> Result<R>,
+        ) -> Result<R> {
+            let mut f = Some(f);
+            let cached = self
+                .data
+                .read_or_recover()
+                .with(at, |b| (f.take().expect("called once"))(b));
+            match cached {
+                Some(r) => r,
+                None => (f.take().expect("not called"))(&self.data_block(img, at, word)?),
+            }
+        }
+
+        /// Where the fragment block `idx` is: (offset, size word).
+        fn fragment(&self, img: &Image, idx: u32) -> Result<(u64, u32)> {
             if idx >= self.fragment_count {
                 return Err(bad(format!("fragment {idx} of {}", self.fragment_count)));
             }
@@ -1413,7 +1498,7 @@ mod meta {
                 off: (idx % 512) as usize * 16,
             };
             let e = self.take(img, &mut c, 16)?;
-            self.data_block(img, le64(&e, 0), le32(&e, 8))
+            Ok((le64(&e, 0), le32(&e, 8)))
         }
 
         /// Read from `f` at `offset`; short only at the end of the file.
@@ -1426,38 +1511,47 @@ mod meta {
                     break;
                 }
                 let idx = pos / bs;
-                let (data, start) = if idx < f.blocks.len() as u64 {
+                let out = &mut buf[done..];
+                // copy what this block holds of the file at `pos`, starting
+                // at `start` in the block
+                let left = f.size - pos;
+                let copy = |data: &[u8], start: usize, out: &mut [u8]| {
+                    let end = (data.len() as u64).min(start as u64 + left) as usize;
+                    let n = (end - start).min(out.len());
+                    out[..n].copy_from_slice(&data[start..start + n]);
+                    Ok(n)
+                };
+                let n = if idx < f.blocks.len() as u64 {
                     let i = idx as usize;
                     let len = (f.size - idx * bs).min(bs) as usize;
+                    let start = (pos - idx * bs) as usize;
                     let word = f.blocks[i];
                     if word & 0x00ff_ffff == 0 {
                         // sparse: zeros
-                        let n = (len - (pos - idx * bs) as usize).min(buf.len() - done);
-                        buf[done..done + n].fill(0);
-                        done += n;
-                        continue;
+                        let n = (len - start).min(out.len());
+                        out[..n].fill(0);
+                        n
+                    } else {
+                        self.with_block(img, f.offsets[i], word, |b| {
+                            if b.len() < len {
+                                return Err(bad(format!("data block {i} decompressed short")));
+                            }
+                            copy(b, start, out)
+                        })?
                     }
-                    let b = self.data_block(img, f.offsets[i], word)?;
-                    if b.len() < len {
-                        return Err(bad(format!("data block {i} decompressed short")));
-                    }
-                    (b, (pos - idx * bs) as usize)
                 } else {
-                    let Some((frag, off)) = f.fragment else {
+                    let Some((at, word, off)) = f.fragment else {
                         return Err(bad("file data past its blocks"));
                     };
-                    let b = self.fragment(img, frag)?;
                     let tail = f.size - f.blocks.len() as u64 * bs;
-                    if u64::from(off) + tail > b.len() as u64 {
-                        return Err(bad("fragment tail past its block"));
-                    }
                     let start = off as usize + (pos - f.blocks.len() as u64 * bs) as usize;
-                    (b, start)
+                    self.with_block(img, at, word, |b| {
+                        if u64::from(off) + tail > b.len() as u64 {
+                            return Err(bad("fragment tail past its block"));
+                        }
+                        copy(b, start, out)
+                    })?
                 };
-                // the end of this block's part of the file
-                let end = (data.len() as u64).min(start as u64 + (f.size - pos)) as usize;
-                let n = (end - start).min(buf.len() - done);
-                buf[done..done + n].copy_from_slice(&data[start..start + n]);
                 done += n;
             }
             Ok(done)
@@ -1632,22 +1726,22 @@ mod tests {
     fn caches_are_bounded_and_dropped_on_unload() {
         let (p, dir) = package("bounded");
         let o = p.opened().unwrap();
-        o.files.lock_or_recover().cap = 3;
+        o.files.write_or_recover().cap = 3;
         o.meta.set_caps(2, 3);
         let all = files();
         for (path, c) in &all {
             assert_eq!(&p.read_file(path).unwrap(), c);
-            assert!(o.files.lock_or_recover().map.len() <= 3);
+            assert!(o.files.write_or_recover().map.len() <= 3);
             let (m, d) = o.meta.cached();
             assert!(m <= 2 && d <= 3, "{m} {d}");
         }
         // the most recently used are kept
         let last = o.ino_of_path(&all[all.len() - 1].0).unwrap();
-        assert!(o.files.lock_or_recover().map.contains_key(&last));
+        assert!(o.files.write_or_recover().map.contains_key(&last));
         // unloading drops them even while someone holds the package open
         let future = SystemTime::now() + Duration::from_secs(60);
         assert!(p.unload_if_idle(future));
-        assert!(o.files.lock_or_recover().map.is_empty());
+        assert!(o.files.write_or_recover().map.is_empty());
         assert_eq!(o.meta.cached(), (0, 0));
         assert!(!p.is_open());
         // and reading again reopens
@@ -1684,7 +1778,7 @@ mod tests {
     fn concurrent_reads_return_the_right_bytes() {
         let (p, dir) = package("concurrent");
         let o = p.opened().unwrap();
-        o.files.lock_or_recover().cap = 5;
+        o.files.write_or_recover().cap = 5;
         o.meta.set_caps(3, 2);
         let all = files();
         std::thread::scope(|s| {
