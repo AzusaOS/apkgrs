@@ -177,6 +177,28 @@ pub fn mounts_at(path: &std::path::Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The per-mount-point options (`ro,nosuid,...`) of the innermost mount on
+/// `path`, from `/proc/self/mountinfo`; `None` if there is no mount there
+/// or it can't be read.
+#[cfg(feature = "fuse")]
+pub fn mount_point_options(path: &std::path::Path) -> Option<String> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mount_point_options_in(&info, path.as_os_str().as_encoded_bytes())
+}
+
+#[cfg(feature = "fuse")]
+fn mount_point_options_in(info: &str, want: &[u8]) -> Option<String> {
+    info.lines()
+        .filter_map(|line| {
+            let (left, _) = line.split_once(" - ")?;
+            let mut f = left.split(' ').skip(4);
+            let point = f.next()?;
+            let opts = f.next()?;
+            (unescape_mountinfo(point) == want).then(|| opts.to_string())
+        })
+        .next_back()
+}
+
 /// mountinfo escapes space, tab, newline and backslash as `\ooo`.
 #[cfg(feature = "fuse")]
 fn unescape_mountinfo(s: &str) -> Vec<u8> {
@@ -208,6 +230,23 @@ mod tests {
         );
         assert_eq!(super::unescape_mountinfo(r"/a\04"), b"/a\\04");
         assert_eq!(super::unescape_mountinfo("/pkg/main"), b"/pkg/main");
+    }
+
+    #[test]
+    fn mount_point_options_of_the_innermost_mount() {
+        let info = "\
+30 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+40 30 0:38 / /pkg/main rw,relatime - tmpfs none rw\n\
+43 40 0:39 / /pkg/main ro,nosuid,nodev,noatime - fuse.apkg apkg ro,user_id=0\n";
+        assert_eq!(
+            super::mount_point_options_in(info, b"/pkg/main").as_deref(),
+            Some("ro,nosuid,nodev,noatime")
+        );
+        assert_eq!(
+            super::mount_point_options_in(info, b"/").as_deref(),
+            Some("rw,relatime")
+        );
+        assert_eq!(super::mount_point_options_in(info, b"/pkg"), None);
     }
 
     #[test]

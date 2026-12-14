@@ -204,8 +204,12 @@ impl Mount {
         if opts.allow_other {
             data.push_str(",allow_other");
         }
-        let flags =
-            MountFlags::READ_ONLY | MountFlags::NO_SUID | MountFlags::NO_DEV | MountFlags::NO_ATIME;
+        // No `nosuid`: packages ship setuid programs (su, sudo, mount, ...)
+        // and the root mount is where the system runs them from. Only root
+        // gets here, and package contents are verified against the signed
+        // database. The fusermount path stays nosuid; the kernel would not
+        // allow otherwise.
+        let flags = MountFlags::READ_ONLY | MountFlags::NO_DEV | MountFlags::NO_ATIME;
         oscall::fs::linux::mount(
             &opts.fsname,
             path_str(mountpoint)?,
@@ -213,11 +217,60 @@ impl Mount {
             flags,
             &data,
         )?;
+        Self::ensure_suid(mountpoint);
         Ok(Mount {
             dev: Arc::new(dev),
             mountpoint: mountpoint.to_path_buf(),
             unmounted: AtomicBool::new(false),
         })
+    }
+
+    /// Check that the root mount honours setuid bits, and remount it without
+    /// `nosuid` if it came up with it. A mount that stays `nosuid` (in a
+    /// user namespace the flag can be locked) is reported and kept: all but
+    /// the setuid programs still work.
+    fn ensure_suid(mountpoint: &Path) {
+        use oscall::fs::linux::{
+            MountAttributes, MountSetAttr, MountSetAttrFlags, mount_setattr, remount_bind,
+        };
+        let nosuid = || {
+            sys::mount_point_options(mountpoint)
+                .is_some_and(|o| o.split(',').any(|f| f == "nosuid"))
+        };
+        if !nosuid() {
+            return;
+        }
+        let Ok(path) = path_str(mountpoint) else {
+            return;
+        };
+        // mount_setattr (Linux 5.12) clears the one flag; before that, the
+        // flags of the mount point are replaced as a whole.
+        let res = mount_setattr(
+            None,
+            path,
+            MountSetAttrFlags::empty(),
+            &MountSetAttr::new().clear(MountAttributes::NO_SUID),
+        )
+        .or_else(|_| {
+            remount_bind(
+                path,
+                MountFlags::READ_ONLY | MountFlags::NO_DEV | MountFlags::NO_ATIME,
+            )
+        });
+        match res {
+            Ok(()) if !nosuid() => crate::log!(
+                "apkgfs: {} was mounted nosuid, remounted without it",
+                mountpoint.display()
+            ),
+            Ok(()) => crate::log!(
+                "apkgfs: {} is still nosuid after a remount: setuid programs will not work",
+                mountpoint.display()
+            ),
+            Err(e) => crate::log!(
+                "apkgfs: {} is nosuid and could not be remounted ({e}): setuid programs will not work",
+                mountpoint.display()
+            ),
+        }
     }
 
     fn mount_fusermount(mountpoint: &Path, opts: &MountOptions) -> io::Result<Mount> {
