@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/AzusaOS/apkgrs/compare/v0.1.0...v0.1.1) - 2026-12-14
+
+### Other
+
+- the root mount is not nosuid, and is remounted if it comes up so
+
 ### Fixed
 
 - the root mount is no longer `nosuid`, so setuid programs in packages work; a root mount that still comes up `nosuid` is remounted without it
