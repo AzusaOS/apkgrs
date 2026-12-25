@@ -75,6 +75,7 @@ mod pkgfile;
 pub mod provides;
 mod remote;
 mod sig;
+mod squash;
 mod store;
 mod sync;
 mod timefmt;

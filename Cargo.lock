@@ -109,9 +109,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "oscall"
-version = "0.1.6"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2315c8bd86ffd3644f5ba670151c287352e693699fac2fc8d85a721269fa7559"
+checksum = "cd4ddc0e6d152e4248bb57e87a8f0cf6dd3380e37c95f816511d4cabb8c31b8f"
 
 [[package]]
 name = "pin-project-lite"

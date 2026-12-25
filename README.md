@@ -25,8 +25,8 @@ first-party [`rsurl`](https://crates.io/crates/rsurl) (HTTP/TLS),
 [`purecrypto`](https://crates.io/crates/purecrypto) (sha256, ed25519),
 [`fstool`](https://crates.io/crates/fstool) (squashfs, with
 [`compcol`](https://crates.io/crates/compcol) for decompression) and, with the
-`fuse` or `tools` feature, [`oscall`](https://crates.io/crates/oscall) (system
-calls without libc). The FUSE server talks to `/dev/fuse` directly, without
+`watch` (default), `fuse` or `tools` feature,
+[`oscall`](https://crates.io/crates/oscall) (system calls without libc). The FUSE server talks to `/dev/fuse` directly, without
 libfuse. Release binaries (x86_64, aarch64, i686 and armv7) are built for
 the libc-free fullrust targets, so they run on any Linux kernel with nothing
 else installed.
@@ -161,10 +161,15 @@ signature: for bootstrapping builds, like a Python package whose build needs
 Python. An image named `<full name>.<os>.<arch>.squashfs`, e.g.
 `dev-lang.python.core.3.13.0.linux.amd64.squashfs`, wins over the repository
 for its name and every prefix of it (`dev-lang.python.core` then links to
-it). Images added, rebuilt or removed are picked up within a second. If
+it). The directory is watched (inotify), so images added, rebuilt or removed
+are picked up as soon as they are written, before anything asks for them;
+without the default `watch` feature, or where the directory can't be
+watched, it is rescanned on access instead, at most once a second. If
 there is no local database and the repository can't be reached, the daemon
 still starts and serves the unsigned images. Their `/.ld.so.cache` is merged
-into `ld.so.cache`, ahead of the signed packages'. The library takes the
+into `ld.so.cache`, ahead of the signed packages', and the paths they
+provide (what `apkg-convert` would list in their metadata) answer
+`apkg-ctl provides` and `ls` like the repository's. The library takes the
 directory as `Config::unsigned`.
 
 ### Release channels

@@ -38,7 +38,12 @@ path = "src/bin/apkg-index.rs"
 required-features = ["tools"]
 
 [features]
-default = []
+default = ["watch"]
+# Watch the unsigned images directory (`Config::unsigned`) with inotify (or
+# the platform's equivalent, through oscall), so images added, rebuilt or
+# removed are picked up as they appear, before anything asks for them.
+# Without it, the directory is rescanned on access (at most once a second).
+watch = ["dep:oscall"]
 # Pure-Rust FUSE server speaking the kernel protocol on /dev/fuse directly
 # (raw syscalls through oscall, no libc / libfuse). Linux only.
 fuse = ["dep:oscall"]
@@ -52,10 +57,11 @@ tools = ["dep:oscall", "purecrypto/cipher", "purecrypto/kdf", "purecrypto/rng"]
 [dependencies]
 # All four are first-party pure-Rust crates: no C toolchain, and they build
 # on the libc-free `x86_64-unknown-linux-fullrust` target. oscall (system
-# calls without libc) is only pulled in by the `fuse` and `tools` features,
+# calls without libc) is only pulled in by the `watch`, `fuse` and `tools`
+# features,
 # and never appears in the public API.
 fstool = { version = "0.5.8", default-features = false, features = ["squashfs", "gzip"] }
-oscall = { version = "0.1.6", optional = true }
+oscall = { version = "0.1.12", optional = true }
 purecrypto = { version = "0.10.9", default-features = false, features = ["std", "hash", "ec"] }
 rsurl = { version = "0.1.23", default-features = false, features = ["purecrypto-tls"] }
 

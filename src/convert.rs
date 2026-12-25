@@ -10,8 +10,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use fstool::block::{BlockDevice, FileBackend};
-use fstool::fs::squashfs::Squashfs;
+use fstool::block::BlockDevice;
 
 use crate::base64;
 use crate::error::{Error, Result};
@@ -20,6 +19,7 @@ use crate::package::FileKind;
 use crate::pkgfile::HEADER_LEN;
 use crate::sig::{self, SIGNATURE_SIZE};
 use crate::sign::{self, Signer};
+use crate::squash::{Image, ProvidedPath};
 
 /// Metadata larger than this is refused.
 pub const MAX_META: usize = 1024 * 1024;
@@ -73,113 +73,6 @@ impl PackageName {
     }
 }
 
-/// Go's `fs.FileMode` encoding of a mode (type bits are Go's own).
-fn go_file_mode(kind: FileKind, perm: u16) -> u32 {
-    let mut m = u32::from(perm & 0o777);
-    if perm & 0o4000 != 0 {
-        m |= 1 << 23;
-    }
-    if perm & 0o2000 != 0 {
-        m |= 1 << 22;
-    }
-    if perm & 0o1000 != 0 {
-        m |= 1 << 20;
-    }
-    m | match kind {
-        FileKind::Dir => 1 << 31,
-        FileKind::Symlink => 1 << 27,
-        FileKind::BlockDevice => 1 << 26,
-        FileKind::CharDevice => (1 << 26) | (1 << 21),
-        FileKind::Fifo => 1 << 25,
-        FileKind::Socket => 1 << 24,
-        FileKind::File => 0,
-    }
-}
-
-fn kind_of(k: fstool::fs::EntryKind) -> FileKind {
-    use fstool::fs::EntryKind as E;
-    match k {
-        E::Dir => FileKind::Dir,
-        E::Symlink => FileKind::Symlink,
-        E::Char => FileKind::CharDevice,
-        E::Block => FileKind::BlockDevice,
-        E::Fifo => FileKind::Fifo,
-        E::Socket => FileKind::Socket,
-        _ => FileKind::File,
-    }
-}
-
-/// Match one path segment against a glob segment (`*` and `?`).
-fn seg_match(pat: &[u8], s: &[u8]) -> bool {
-    match pat.split_first() {
-        None => s.is_empty(),
-        Some((b'*', rest)) => (0..=s.len()).any(|i| seg_match(rest, &s[i..])),
-        Some((b'?', rest)) => !s.is_empty() && seg_match(rest, &s[1..]),
-        Some((c, rest)) => s.first() == Some(c) && seg_match(rest, &s[1..]),
-    }
-}
-
-/// Read access to the image being converted.
-struct Image {
-    sq: Squashfs,
-    dev: FileBackend,
-}
-
-impl Image {
-    fn list(&mut self, dir: &str) -> Vec<(String, FileKind)> {
-        self.sq
-            .list_path(&mut self.dev, dir)
-            .map(|l| l.into_iter().map(|e| (e.name, kind_of(e.kind))).collect())
-            .unwrap_or_default()
-    }
-
-    /// `fs.Glob` over the image (relative patterns, no escapes).
-    fn glob(&mut self, pattern: &str) -> Vec<String> {
-        let mut cur = vec![String::new()];
-        let segs: Vec<&str> = pattern.split('/').collect();
-        for (i, seg) in segs.iter().enumerate() {
-            let last = i == segs.len() - 1;
-            let mut next = Vec::new();
-            for base in &cur {
-                let dir = if base.is_empty() {
-                    "/".to_string()
-                } else {
-                    format!("/{base}")
-                };
-                let mut entries = self.list(&dir);
-                entries.sort_by(|a, b| a.0.cmp(&b.0));
-                for (name, kind) in entries {
-                    if !seg_match(seg.as_bytes(), name.as_bytes())
-                        || (!last && kind != FileKind::Dir)
-                    {
-                        continue;
-                    }
-                    next.push(if base.is_empty() {
-                        name
-                    } else {
-                        format!("{base}/{name}")
-                    });
-                }
-            }
-            cur = next;
-        }
-        cur
-    }
-
-    fn read_file(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
-        let mut r = match self.sq.open_file_reader(&mut self.dev, path) {
-            Ok(r) => r,
-            Err(fstool::Error::InvalidArgument(m)) if m.contains("no such entry") => {
-                return Ok(None);
-            }
-            Err(e) => return Err(Error::fs(e)),
-        };
-        let mut v = Vec::new();
-        r.read_to_end(&mut v)?;
-        Ok(Some(v))
-    }
-}
-
 /// Outcome of a conversion.
 #[derive(Debug)]
 pub struct Converted {
@@ -201,12 +94,10 @@ pub fn convert(signer: &dyn Signer, input: &Path, out_dir: &Path) -> Result<Conv
     let pn = PackageName::parse(&full)?;
     crate::log!("preparing {} ...", input.display());
 
-    let mut dev = FileBackend::open_read_only(input).map_err(Error::fs)?;
-    let file_size = dev.total_size();
-    let sq = Squashfs::open(&mut dev).map_err(Error::fs)?;
-    let inodes = sq.superblock().inode_count;
-    let created = i64::from(sq.superblock().mkfs_time);
-    let mut img = Image { sq, dev };
+    let mut img = Image::open(input)?;
+    let file_size = img.dev.total_size();
+    let inodes = img.sq.superblock().inode_count;
+    let created = i64::from(img.sq.superblock().mkfs_time);
 
     // hash table: one sha256 per block, ~1500 blocks, 4 KiB..128 KiB
     let mut block_size: u64 = 4096;
@@ -262,60 +153,34 @@ pub fn convert(signer: &dyn Signer, input: &Path, out_dir: &Path) -> Result<Conv
         }
     }
 
-    let mut ldso = None;
-    let globs: Vec<&str> = match pn.subcat.as_str() {
-        "core" => vec!["bin/*", "sbin/*", "udev/*"],
-        "libs" => {
-            ldso = img.read_file("/.ld.so.cache")?;
-            if pn.arch == "amd64" {
-                vec!["lib32/*", "lib64/*"]
-            } else {
-                vec!["lib/*"]
-            }
-        }
-        "dev" => vec!["pkgconfig/*.pc", "cmake/*", "bin/*", "sbin/*"],
-        "mod" => vec![
-            "pkgconfig/*.pc",
-            "cmake/*",
-            "bin/*",
-            "sbin/*",
-            "lib/python*/site-packages/*",
-        ],
-        "doc" => vec!["man/man*/*", "man/*/man*/*", "info/*"],
-        _ => vec![],
+    let ldso = if pn.subcat == "libs" {
+        img.read_file("/.ld.so.cache")?
+    } else {
+        None
     };
-
-    // provides: path → JSON object
-    let mut provides: BTreeMap<String, String> = BTreeMap::new();
-    for g in globs {
-        for m in img.glob(g) {
-            if provides.contains_key(&m) {
-                continue;
-            }
-            let Ok(meta) = img.sq.inode_meta(&mut img.dev, &format!("/{m}")) else {
-                continue;
-            };
-            let kind = kind_of(meta.kind);
-            if kind == FileKind::Symlink {
-                if let Ok(t) = img.sq.read_symlink(&mut img.dev, &format!("/{m}"))
-                    && !t.contains('/')
-                {
+    let provides: BTreeMap<String, String> = img
+        .provides(&pn.subcat, &pn.arch)
+        .into_iter()
+        .map(|(m, p)| {
+            let o = match p {
+                ProvidedPath::Symlink(t) => {
                     let mut o = String::from("{\"symlink\":");
                     write_str(&mut o, &t);
                     o.push('}');
-                    provides.insert(m, o);
+                    o
                 }
-            } else {
-                let mode = go_file_mode(kind, meta.mode);
-                let mut o = format!("{{\"mode\":{mode}");
-                if meta.file_size > 0 {
-                    o.push_str(&format!(",\"size\":{}", meta.file_size));
+                ProvidedPath::File { mode, size } => {
+                    let mut o = format!("{{\"mode\":{mode}");
+                    if size > 0 {
+                        o.push_str(&format!(",\"size\":{size}"));
+                    }
+                    o.push('}');
+                    o
                 }
-                o.push('}');
-                provides.insert(m, o);
-            }
-        }
-    }
+            };
+            (m, o)
+        })
+        .collect();
 
     // metadata JSON, keys in alphabetical order like published packages
     let mut j = String::from("{");
@@ -480,16 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn globbing() {
-        assert!(seg_match(b"*", b"anything"));
-        assert!(seg_match(b"*.pc", b"zlib.pc"));
-        assert!(!seg_match(b"*.pc", b"zlib.pcx"));
-        assert!(seg_match(b"python*", b"python3.12"));
-        assert!(seg_match(b"man?", b"man1"));
-        assert!(!seg_match(b"man?", b"man"));
-    }
-
-    #[test]
     fn provides_lists_files_and_symlinks() {
         use fstool::fs::FileSource;
         use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
@@ -541,12 +396,5 @@ mod tests {
         );
         assert!(prov.get("bin/env").is_none());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn go_modes() {
-        assert_eq!(go_file_mode(FileKind::File, 0o755), 0o755);
-        assert_eq!(go_file_mode(FileKind::Dir, 0o755), (1 << 31) | 0o755);
-        assert_eq!(go_file_mode(FileKind::File, 0o4755), (1 << 23) | 0o755);
     }
 }

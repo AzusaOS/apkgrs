@@ -199,6 +199,10 @@ struct Shared {
     /// When the unsigned directory is due for a rescan, in milliseconds
     /// since `epoch`; the thread that moves it forward scans.
     unsigned_due: std::sync::atomic::AtomicU64,
+    /// One scan of the unsigned directory at a time: a scan forced by the
+    /// watcher must not be overtaken by one that listed the directory
+    /// before the change.
+    unsigned_scan: Mutex<()>,
     epoch: Instant,
 }
 
@@ -391,10 +395,52 @@ struct UnsignedImage {
     /// The image's own `/.ld.so.cache` entries, merged into the
     /// database's `ld.so.cache`.
     ldso: Vec<ldcache::Entry>,
+    /// The paths it provides (see [`Db::provided`]), in byte order: what
+    /// `apkg-convert` would list in its metadata.
+    provides: Vec<UnsignedPath>,
+}
+
+impl UnsignedImage {
+    /// First of the paths `>= key` (`> key` unless `inclusive`).
+    fn seek(&self, key: &str, inclusive: bool) -> Option<&UnsignedPath> {
+        let i = self.provides.partition_point(|p| {
+            if inclusive {
+                p.path.as_str() < key
+            } else {
+                p.path.as_str() <= key
+            }
+        });
+        self.provides.get(i)
+    }
+
+    fn find(&self, path: &str) -> Option<&UnsignedPath> {
+        self.seek(path, true).filter(|p| p.path == path)
+    }
+}
+
+/// One path an unsigned image provides.
+struct UnsignedPath {
+    path: String,
+    /// `st_mode`
+    mode: u32,
+    /// Size in bytes (the target's length for a symlink).
+    size: u64,
+    /// Symlink target; empty when not a symlink.
+    target: String,
 }
 
 /// How often the unsigned directory is rescanned, at most.
 const UNSIGNED_RESCAN: Duration = Duration::from_secs(1);
+/// The watcher rescans once the directory has been quiet this long: an
+/// image being written is read once, finished.
+#[cfg(feature = "watch")]
+const UNSIGNED_SETTLE: Duration = Duration::from_millis(250);
+/// ... or once changes have gone on this long (an image written slowly).
+#[cfg(feature = "watch")]
+const UNSIGNED_SETTLE_MAX: Duration = Duration::from_secs(5);
+/// How often the watcher checks that the database is still open.
+#[cfg(feature = "watch")]
+const UNSIGNED_WATCH_POLL: Duration = Duration::from_secs(1);
 
 /// The database of one platform.
 pub struct SubDb {
@@ -449,6 +495,7 @@ impl Db {
                 unsigned: Published::new(UnsignedMap::new()),
                 unsigned_bad: Mutex::new(Default::default()),
                 unsigned_due: Default::default(),
+                unsigned_scan: Mutex::new(()),
                 epoch: Instant::now(),
             }),
         };
@@ -456,9 +503,17 @@ impl Db {
         let sub = db.sub(primary)?;
         let _ = db.shared.primary.set(sub);
         db.load_ldso_extra();
+        // watched from before the first scan: nothing added in between is
+        // missed
+        #[cfg(feature = "watch")]
+        let watcher = db.watch_unsigned();
         // the unsigned images are known before any lookup (later scans
         // don't hold lookups up)
         db.scan_unsigned();
+        #[cfg(feature = "watch")]
+        if let Some(w) = watcher {
+            db.spawn_unsigned_watcher(w);
+        }
         Ok(db)
     }
 
@@ -1004,9 +1059,9 @@ impl Db {
     /// One thread scans while the others go on with the images found
     /// before: lookups are never held up by a scan.
     fn scan_unsigned(&self) {
-        let Some(dir) = &self.shared.cfg.unsigned else {
+        if self.shared.cfg.unsigned.is_none() {
             return;
-        };
+        }
         let now = self.shared.epoch.elapsed().as_millis() as u64;
         let due = self.shared.unsigned_due.load(Ordering::Acquire);
         if now < due
@@ -1023,6 +1078,27 @@ impl Db {
         {
             return;
         }
+        self.rescan_unsigned();
+    }
+
+    /// Rescan the unsigned directory now (the watcher saw it change), and
+    /// put the next scan on access [`UNSIGNED_RESCAN`] from now.
+    #[cfg(feature = "watch")]
+    fn rescan_unsigned_now(&self) {
+        let now = self.shared.epoch.elapsed().as_millis() as u64;
+        self.shared
+            .unsigned_due
+            .store(now + UNSIGNED_RESCAN.as_millis() as u64, Ordering::Release);
+        self.rescan_unsigned();
+    }
+
+    /// Scan the unsigned directory: read the images that are new or
+    /// changed, drop those that are gone.
+    fn rescan_unsigned(&self) {
+        let Some(dir) = &self.shared.cfg.unsigned else {
+            return;
+        };
+        let _scan = self.shared.unsigned_scan.lock_or_recover();
         // (platform, full name, path, size, key) of each image
         let mut files = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -1081,7 +1157,7 @@ impl Db {
         let mut bad = Vec::new();
         for (ao, full, path, size, key) in files {
             let fname = format!("{full}.squashfs");
-            let (inodes, ldso) = match read_unsigned(&path) {
+            let (inodes, ldso, provides) = match read_unsigned(&path, &full) {
                 Ok(r) => r,
                 Err(e) => {
                     crate::log!("apkgdb: skipping unsigned {fname}: {e}");
@@ -1099,10 +1175,15 @@ impl Db {
                 ao,
                 self.shared.net.clone(),
             ));
-            found
-                .entry(ao)
-                .or_default()
-                .insert(full, Arc::new(UnsignedImage { key, pkg, ldso }));
+            found.entry(ao).or_default().insert(
+                full,
+                Arc::new(UnsignedImage {
+                    key,
+                    pkg,
+                    ldso,
+                    provides,
+                }),
+            );
             changed = true;
         }
         self.shared.unsigned_bad.lock_or_recover().extend(bad);
@@ -1114,6 +1195,80 @@ impl Db {
             if let Some(p) = self.shared.primary.get() {
                 self.ldso_changed(p);
             }
+        }
+    }
+
+    /// Start watching the unsigned directory, if there is one; `None`
+    /// (logged) when it can't be watched: scans on access still find
+    /// changes then.
+    #[cfg(feature = "watch")]
+    fn watch_unsigned(&self) -> Option<oscall::fs::Watcher> {
+        let dir = self.shared.cfg.unsigned.as_ref()?;
+        match oscall::fs::Watcher::new(dir.as_os_str()) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                crate::log!(
+                    "apkgdb: cannot watch {} ({e}): unsigned images are found on access only",
+                    dir.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Rescan the unsigned directory whenever an image in it changes,
+    /// once the changes settle (see [`UNSIGNED_SETTLE`]), from a thread
+    /// of its own that ends with the database.
+    #[cfg(feature = "watch")]
+    fn spawn_unsigned_watcher(&self, w: oscall::fs::Watcher) {
+        let shared = Arc::downgrade(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name("apkg-unsigned".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 16 * 1024];
+                // since when changes wait for a scan
+                let mut pending: Option<Instant> = None;
+                loop {
+                    let timeout = if pending.is_some() {
+                        UNSIGNED_SETTLE
+                    } else {
+                        UNSIGNED_WATCH_POLL
+                    };
+                    let changed = match w.read(&mut buf, Some(timeout)) {
+                        // a change without a name: anything may have changed
+                        Ok(mut c) => {
+                            c.any(|c| c.name().is_none_or(|n| n.ends_with(b".squashfs")))
+                        }
+                        Err(e) if e.kind() == oscall::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            crate::log!(
+                                "apkgdb: watching unsigned images failed ({e}): they are found on access only"
+                            );
+                            return;
+                        }
+                    };
+                    // the database is gone: stop
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    let since = match (changed, pending) {
+                        (true, None) => {
+                            pending = Some(Instant::now());
+                            continue;
+                        }
+                        (_, Some(since)) => since,
+                        (false, None) => continue,
+                    };
+                    // still being written: wait until quiet, but not forever
+                    if changed && since.elapsed() < UNSIGNED_SETTLE_MAX {
+                        continue;
+                    }
+                    pending = None;
+                    Db { shared }.rescan_unsigned_now();
+                }
+            });
+        if let Err(e) = spawned {
+            crate::log!("apkgdb: cannot watch unsigned images ({e}): found on access only");
         }
     }
 
@@ -1151,18 +1306,20 @@ impl Db {
     /// resolves to (pins included) is used when it has the path, else the
     /// newest version that does. Groups whose resolved version has the
     /// path come first, then by name.
+    ///
+    /// Unsigned images (see [`Config::unsigned`]) provide paths too, as
+    /// their metadata would list them; they win over the database for
+    /// their name like [`Db::lookup`] does: the newest unsigned image of a
+    /// name is its current version.
     pub fn provided(&self, archos: ArchOs, path: &str) -> Result<Vec<crate::Provided>> {
         let sub = self.sub(archos)?;
         let store = sub.store.load();
-        let Some(t) = store.provides() else {
-            return Ok(Vec::new());
-        };
         let channel = self.shared.channel.load();
-        let mut current = Current::new(&store, &channel);
-        Ok(match t.find(path) {
-            Some(i) => choose(&mut current, path, &t.entries(i)),
-            None => Vec::new(),
-        })
+        self.scan_unsigned();
+        let unsigned = self.shared.unsigned.load();
+        let mut current = Current::new(&store, &channel, unsigned.get(&archos));
+        let cands = current.candidates(store.provides(), path);
+        Ok(choose(&mut current, path, cands))
     }
 
     /// Every provided path starting with `prefix` in `archos`'s database,
@@ -1185,24 +1342,45 @@ impl Db {
         use crate::provides::{S_IFDIR, past_dir};
         let sub = self.sub(archos)?;
         let store = sub.store.load();
-        let Some(t) = store.provides() else {
-            return Ok(Vec::new());
-        };
         let channel = self.shared.channel.load();
+        self.scan_unsigned();
+        let unsigned = self.shared.unsigned.load();
         // the same packages provide many of the paths of a page
-        let mut current = Current::new(&store, &channel);
-        let mut i = t.lower_bound(prefix);
+        let mut current = Current::new(&store, &channel, unsigned.get(&archos));
+        let t = store.provides();
+        // the next path is the first `>= from` (`> from` unless inclusive),
+        // in the database's index or in any unsigned image
+        let (mut from, mut inclusive) = (prefix.to_string(), true);
         if !after.is_empty() {
             let resume = if after.ends_with('/') {
-                t.lower_bound(&past_dir(after))
+                (past_dir(after), true)
             } else {
-                t.upper_bound(after)
+                (after.to_string(), false)
             };
-            i = i.max(resume);
+            if resume.0.as_str() >= prefix {
+                (from, inclusive) = resume;
+            }
         }
         let mut out = Vec::new();
-        while i < t.len() && out.len() < limit {
-            let path = t.path(i);
+        while out.len() < limit {
+            let signed = t.and_then(|t| {
+                let i = if inclusive {
+                    t.lower_bound(&from)
+                } else {
+                    t.upper_bound(&from)
+                };
+                (i < t.len()).then(|| t.path(i))
+            });
+            let Some(path) = current
+                .unsigned
+                .iter()
+                .filter_map(|&(_, img)| img.seek(&from, inclusive))
+                .map(|p| p.path.as_str())
+                .chain(signed)
+                .min()
+            else {
+                break;
+            };
             let Some(rest) = path.strip_prefix(prefix) else {
                 break;
             };
@@ -1216,13 +1394,14 @@ impl Db {
                     symlink: None,
                     current: true,
                 });
-                i = t.lower_bound(&past_dir(dir));
+                (from, inclusive) = (past_dir(dir), true);
                 continue;
             }
-            if let Some(best) = choose(&mut current, path, &t.entries(i)).into_iter().next() {
+            let cands = current.candidates(t, path);
+            if let Some(best) = choose(&mut current, path, cands).into_iter().next() {
                 out.push(best);
             }
-            i += 1;
+            (from, inclusive) = (path.to_string(), false);
         }
         Ok(out)
     }
@@ -2017,23 +2196,44 @@ impl SubDb {
 
 /// Inode count of the squashfs image at `path` (from its superblock), and
 /// the entries of its `/.ld.so.cache`, if it has one.
-fn read_unsigned(path: &Path) -> Result<(u32, Vec<ldcache::Entry>)> {
-    use std::io::Read;
-    let mut dev = fstool::block::FileBackend::open_read_only(path).map_err(Error::fs)?;
-    let sq = fstool::fs::squashfs::Squashfs::open(&mut dev).map_err(Error::fs)?;
-    let inodes = sq.superblock().inode_count;
-    let mut raw = Vec::new();
-    let ldso = match sq.open_file_reader(&mut dev, "/.ld.so.cache") {
-        Ok(mut r) => {
-            r.read_to_end(&mut raw)?;
-            ldcache::parse(&raw).unwrap_or_else(|e| {
-                crate::log!("apkgdb: {}: bad /.ld.so.cache: {e}", path.display());
-                Vec::new()
-            })
-        }
-        Err(_) => Vec::new(),
+fn read_unsigned(path: &Path, full: &str) -> Result<(u32, Vec<ldcache::Entry>, Vec<UnsignedPath>)> {
+    use crate::provides::{S_IFLNK, posix_mode};
+    use crate::squash::{Image, ProvidedPath};
+    let mut img = Image::open(path)?;
+    let inodes = img.sq.superblock().inode_count;
+    let ldso = match img.read_file("/.ld.so.cache") {
+        Ok(Some(raw)) => ldcache::parse(&raw).unwrap_or_else(|e| {
+            crate::log!("apkgdb: {}: bad /.ld.so.cache: {e}", path.display());
+            Vec::new()
+        }),
+        _ => Vec::new(),
     };
-    Ok((inodes, ldso))
+    // `category.name.subcat.version….os.arch`
+    let parts: Vec<&str> = full.split('.').collect();
+    let provides = if parts.len() >= 5 {
+        img.provides(parts[2], parts[parts.len() - 1])
+    } else {
+        Default::default()
+    };
+    let provides = provides
+        .into_iter()
+        .filter(|(p, _)| p.len() <= crate::provides::MAX_PATH)
+        .map(|(path, p)| match p {
+            ProvidedPath::Symlink(target) => UnsignedPath {
+                path,
+                mode: S_IFLNK | 0o777,
+                size: target.len() as u64,
+                target,
+            },
+            ProvidedPath::File { mode, size } => UnsignedPath {
+                path,
+                mode: posix_mode(mode.into()),
+                size,
+                target: String::new(),
+            },
+        })
+        .collect();
+    Ok((inodes, ldso, provides))
 }
 
 /// The package `name` (partial, not an exact full name) resolves to: the
@@ -2060,74 +2260,134 @@ fn resolve<'a>(
     store.latest_with_prefix(name)
 }
 
-/// The version each name without version resolves to (see `resolve`),
-/// remembered for the length of one query.
+/// The version each name without version resolves to (see `resolve`;
+/// the newest unsigned image of the name first), remembered for the
+/// length of one query.
 struct Current<'a> {
     store: &'a Store,
     channel: &'a str,
+    /// The unsigned images of the platform queried, by full name.
+    unsigned: Vec<(&'a str, &'a UnsignedImage)>,
+    /// Name without version → its newest unsigned image.
+    newest_unsigned: HashMap<&'a str, &'a str>,
     seen: HashMap<&'a str, Option<&'a str>>,
 }
 
 impl<'a> Current<'a> {
-    fn new(store: &'a Store, channel: &'a str) -> Self {
+    fn new(
+        store: &'a Store,
+        channel: &'a str,
+        unsigned: Option<&'a BTreeMap<String, Arc<UnsignedImage>>>,
+    ) -> Self {
+        let unsigned: Vec<(&str, &UnsignedImage)> = unsigned
+            .into_iter()
+            .flatten()
+            .map(|(n, img)| (n.as_str(), &**img))
+            .collect();
+        let mut newest_unsigned: HashMap<&str, &str> = HashMap::new();
+        for &(n, _) in &unsigned {
+            let e = newest_unsigned.entry(unversioned(n)).or_insert(n);
+            if cmp_collated(n, e).is_gt() {
+                *e = n;
+            }
+        }
         Current {
             store,
             channel,
+            unsigned,
+            newest_unsigned,
             seen: HashMap::new(),
         }
     }
 
     /// The full name `base` resolves to.
     fn of(&mut self, base: &'a str) -> Option<&'a str> {
+        if let Some(&n) = self.newest_unsigned.get(base) {
+            return Some(n);
+        }
         let (store, channel) = (self.store, self.channel);
         *self
             .seen
             .entry(base)
             .or_insert_with(|| resolve(store, channel, base, false).map(|p| p.name.as_str()))
     }
+
+    /// Every provider of `path`: the database's (from its index `t`),
+    /// except packages an unsigned image of the same full name replaces,
+    /// and the unsigned images'.
+    fn candidates(&self, t: Option<&'a crate::provides::Table>, path: &str) -> Vec<Candidate<'a>> {
+        let mut out = Vec::new();
+        if let Some(t) = t
+            && let Some(i) = t.find(path)
+        {
+            for e in t.entries(i) {
+                if let Some(p) = self.store.package_at(e.rec)
+                    && !self.unsigned.iter().any(|&(n, _)| n == p.name)
+                {
+                    out.push(Candidate {
+                        name: &p.name,
+                        mode: e.mode,
+                        size: e.size,
+                        target: e.target,
+                    });
+                }
+            }
+        }
+        for &(name, img) in &self.unsigned {
+            if let Some(u) = img.find(path) {
+                out.push(Candidate {
+                    name,
+                    mode: u.mode,
+                    size: u.size,
+                    target: &u.target,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// One package that provides a path, signed or unsigned.
+struct Candidate<'a> {
+    /// Full name of the package.
+    name: &'a str,
+    mode: u32,
+    size: u64,
+    target: &'a str,
 }
 
 /// Order the providers of `path` (see [`Db::provided`]).
 fn choose<'a>(
     current: &mut Current<'a>,
     path: &str,
-    entries: &[crate::provides::Entry<'_>],
+    cands: Vec<Candidate<'a>>,
 ) -> Vec<crate::Provided> {
-    let store = current.store;
-    // name without version → (providing record, its package)
-    let mut groups: BTreeMap<
-        &str,
-        Vec<(&crate::provides::Entry<'_>, &crate::store::StoredPackage)>,
-    > = BTreeMap::new();
-    for e in entries {
-        if let Some(p) = store.package_at(e.rec) {
-            groups.entry(unversioned(&p.name)).or_default().push((e, p));
-        }
+    // name without version → its providers
+    let mut groups: BTreeMap<&str, Vec<Candidate<'a>>> = BTreeMap::new();
+    for c in cands {
+        groups.entry(unversioned(c.name)).or_default().push(c);
     }
     let mut out: Vec<(bool, &str, crate::Provided)> = groups
         .into_iter()
         .filter_map(|(base, cands)| {
             let cur = current.of(base);
-            let found = cur.and_then(|r| cands.iter().find(|(_, p)| p.name == r));
-            let (pick, is_current) = match found {
+            let found = cur.and_then(|r| cands.iter().find(|c| c.name == r));
+            let (c, is_current) = match found {
                 Some(c) => (c, true),
                 None => (
-                    cands
-                        .iter()
-                        .max_by(|a, b| cmp_collated(&a.1.name, &b.1.name))?,
+                    cands.iter().max_by(|a, b| cmp_collated(a.name, b.name))?,
                     false,
                 ),
             };
-            let (e, p) = pick;
             Some((
                 is_current,
                 base,
                 crate::Provided {
                     path: path.to_string(),
-                    package: p.name.clone(),
-                    mode: e.mode,
-                    size: e.size,
-                    symlink: (!e.target.is_empty()).then(|| e.target.to_string()),
+                    package: c.name.to_string(),
+                    mode: c.mode,
+                    size: c.size,
+                    symlink: (!c.target.is_empty()).then(|| c.target.to_string()),
                     current: is_current,
                 },
             ))
@@ -3213,6 +3473,227 @@ mod tests {
             n => panic!("{n:?}"),
         }
         assert_eq!(db.find("t.app.core").unwrap().start_ino(), ino);
+        let _ = std::fs::remove_dir_all(&udir);
+    }
+
+    /// Write a squashfs image holding `entries`: (path, symlink target),
+    /// a file when there is no target; parent directories are made.
+    fn squashfs_tree(path: &Path, entries: &[(&str, Option<&str>)]) {
+        use fstool::fs::squashfs::{EntryMeta, FormatOpts, Squashfs};
+        let mut dev = fstool::block::FileBackend::create(path, 1 << 20).unwrap();
+        let mut sq = Squashfs::format(&mut dev, &FormatOpts::default()).unwrap();
+        let x = EntryMeta {
+            mode: 0o755,
+            ..EntryMeta::default()
+        };
+        let l = EntryMeta {
+            mode: 0o777,
+            ..EntryMeta::default()
+        };
+        let mut dirs = std::collections::HashSet::new();
+        for (p, target) in entries {
+            let mut d = String::new();
+            for part in p
+                .trim_start_matches('/')
+                .split('/')
+                .rev()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                d = format!("{d}/{part}");
+                if dirs.insert(d.clone()) {
+                    sq.create_dir(&mut dev, &d, x, Vec::new()).unwrap();
+                }
+            }
+            match target {
+                Some(t) => sq.create_symlink(&mut dev, p, t, l, Vec::new()).unwrap(),
+                None => {
+                    let src = fstool::fs::FileSource::Reader {
+                        reader: Box::new(std::io::Cursor::new(b"hi".to_vec())),
+                        len: 2,
+                    };
+                    sq.create_file(&mut dev, p, src, x, Vec::new()).unwrap();
+                }
+            }
+        }
+        sq.flush(&mut dev).unwrap();
+    }
+
+    #[test]
+    fn unsigned_images_provide_paths() {
+        const X: u64 = 0o755;
+        let udir = test_dir("provides-unsigned");
+        let _ = std::fs::remove_dir_all(&udir);
+        std::fs::create_dir_all(&udir).unwrap();
+        squashfs_tree(
+            &udir.join("t.app.core.1.5.linux.amd64.squashfs"),
+            &[
+                ("/bin/app", None),
+                ("/bin/app2", Some("app")),
+                // a target with a `/` is left out, like apkg-convert does
+                ("/bin/env", Some("/usr/bin/env")),
+                // not under a provided directory
+                ("/hello", None),
+            ],
+        );
+        squashfs_tree(
+            &udir.join("t.new.core.1.linux.amd64.squashfs"),
+            &[("/bin/new", None)],
+        );
+        // same name as a signed package: the unsigned one replaces it
+        squashfs_tree(
+            &udir.join("t.same.core.1.linux.amd64.squashfs"),
+            &[("/bin/same2", None)],
+        );
+        let db = provides_db_cfg(
+            "unsigned-provides",
+            &[
+                (
+                    "t.app.core.1.0.linux.amd64",
+                    &[("bin/app", X, 5), ("bin/old", X, 5)],
+                ),
+                ("t.app.core.2.0.linux.amd64", &[("bin/app", X, 6)]),
+                ("t.other.core.1.linux.amd64", &[("bin/app", X, 7)]),
+                ("t.same.core.1.linux.amd64", &[("bin/same", X, 7)]),
+            ],
+            &[],
+            Empty,
+            |cfg| cfg.unsigned = Some(udir.clone()),
+        );
+        let who = |l: Vec<crate::Provided>| -> Vec<(String, bool)> {
+            l.into_iter().map(|p| (p.package, p.current)).collect()
+        };
+        let s = |n: &str, current| (format!("{n}.linux.amd64"), current);
+        // the unsigned image is current for its name, even older
+        let app = db.provided(H, "bin/app").unwrap();
+        assert_eq!(
+            who(app.clone()),
+            [s("t.app.core.1.5", true), s("t.other.core.1", true)]
+        );
+        assert_eq!((app[0].mode, app[0].size), (0o100755, 2));
+        // only an older signed version has it
+        assert_eq!(
+            who(db.provided(H, "bin/old").unwrap()),
+            [s("t.app.core.1.0", false)]
+        );
+        let app2 = db.provided(H, "bin/app2").unwrap();
+        assert_eq!(who(app2.clone()), [s("t.app.core.1.5", true)]);
+        assert_eq!(
+            (app2[0].mode, app2[0].size, app2[0].symlink.as_deref()),
+            (0o120777, 3, Some("app"))
+        );
+        assert_eq!(
+            who(db.provided(H, "bin/new").unwrap()),
+            [s("t.new.core.1", true)]
+        );
+        assert_eq!(
+            who(db.provided(H, "bin/same2").unwrap()),
+            [s("t.same.core.1", true)]
+        );
+        for none in ["bin/env", "hello", "bin/same", "bin"] {
+            assert!(db.provided(H, none).unwrap().is_empty(), "{none}");
+        }
+        // listings merge both
+        let paths =
+            |l: Vec<crate::Provided>| -> Vec<String> { l.into_iter().map(|p| p.path).collect() };
+        let all = ["bin/app", "bin/app2", "bin/new", "bin/old", "bin/same2"];
+        assert_eq!(
+            paths(db.list_provided(H, "bin/", "", false, 100).unwrap()),
+            all
+        );
+        let mut got = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = paths(db.list_provided(H, "bin/", &after, false, 1).unwrap());
+            let Some(last) = page.last() else { break };
+            after = last.clone();
+            got.extend(page);
+        }
+        assert_eq!(got, all);
+        assert_eq!(
+            paths(db.list_provided(H, "", "", true, 100).unwrap()),
+            ["bin/"]
+        );
+        assert_eq!(
+            paths(
+                db.list_provided(H, "bin/app", "bin/app", false, 100)
+                    .unwrap()
+            ),
+            ["bin/app2"]
+        );
+        let l = db.list_provided(H, "bin/app", "", false, 100).unwrap();
+        assert_eq!(l[0].package, "t.app.core.1.5.linux.amd64");
+        // other platforms see none of them
+        let arm = ArchOs::new(Os::Linux, Arch::Arm64);
+        if let Ok(l) = db.provided(arm, "bin/new") {
+            assert!(l.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&udir);
+    }
+
+    /// Images added, rebuilt and removed are picked up by the watcher,
+    /// with nothing asking the database.
+    #[cfg(feature = "watch")]
+    #[test]
+    fn unsigned_images_are_watched() {
+        let udir = test_dir("watched-unsigned");
+        let _ = std::fs::remove_dir_all(&udir);
+        std::fs::create_dir_all(&udir).unwrap();
+        let db = provides_db_cfg("watched", &[], &[], Empty, |cfg| {
+            cfg.unsigned = Some(udir.clone())
+        });
+        // what the database holds, without a scan on access
+        let names = |db: &Db| -> Vec<(String, Vec<String>)> {
+            let st = db.shared.unsigned.load();
+            let mut v: Vec<_> = st
+                .values()
+                .flatten()
+                .map(|(n, img)| {
+                    (
+                        n.clone(),
+                        img.provides.iter().map(|p| p.path.clone()).collect(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let wait_for = |want: Vec<(String, Vec<String>)>| {
+            let start = Instant::now();
+            while names(&db) != want {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{:?} != {want:?}",
+                    names(&db)
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let full = "t.w.core.1.linux.amd64";
+        let img = udir.join(format!("{full}.squashfs"));
+        // written in place, as mksquashfs does
+        squashfs_tree(&img, &[("/bin/one", None)]);
+        wait_for(vec![(full.into(), vec!["bin/one".into()])]);
+        // rebuilt: renamed over the old one
+        let tmp = udir.join("tmp.part");
+        squashfs_tree(&tmp, &[("/bin/one", None), ("/bin/two", None)]);
+        std::fs::rename(&tmp, &img).unwrap();
+        wait_for(vec![(
+            full.into(),
+            vec!["bin/one".into(), "bin/two".into()],
+        )]);
+        std::fs::remove_file(&img).unwrap();
+        wait_for(vec![]);
+        // the watcher ends with the database
+        let weak = Arc::downgrade(&db.shared);
+        drop(db);
+        let start = Instant::now();
+        while weak.strong_count() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&udir);
     }
 

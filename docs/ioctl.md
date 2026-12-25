@@ -129,7 +129,7 @@ versions may add fields after the strings.
 | string 3 | target of a symlink (empty otherwise) |
 | `mode` | `st_mode`: file type and permission bits (`S_IFDIR` for a collapsed directory) |
 | `size` | size in bytes (the target's length for a symlink) |
-| `APKG_ENTRY_CURRENT` | the package is the version its name resolves to (`/pkg/main/<name without version>`, pins included) |
+| `APKG_ENTRY_CURRENT` | the package is the version its name resolves to (`/pkg/main/<name without version>`, pins and unsigned images included) |
 
 The path is relative to the package directory:
 `/pkg/main/<string 2>/<string 1>` is the file.
